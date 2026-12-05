@@ -1,0 +1,55 @@
+# Générique — mise en ligne
+
+Trois comptes gratuits à créer une seule fois (~20 minutes) : TMDB (affiches et épisodes), Supabase (ta liste synchronisée), Netlify (héberger l'app).
+
+## 1. Clé TMDB
+1. Crée un compte sur https://www.themoviedb.org/signup
+2. Va dans **Paramètres › API** (https://www.themoviedb.org/settings/api) et demande une clé « Developer » (usage personnel).
+3. Garde la **clé API** ou le **jeton d'accès en lecture** : tu la colleras dans l'app (Profil › Clé TMDB), une seule fois.
+
+## 2. Base de données Supabase (synchronisation PC / iPhone / tablette)
+1. Crée un compte sur https://supabase.com puis **New project** (région Europe, n'importe quel mot de passe).
+2. Menu **SQL Editor › New query** : colle tout le contenu de `supabase.sql`, puis **Run**.
+3. Menu **Project Settings › API** : copie **Project URL** et la clé **anon public**.
+4. Ouvre `config.js` et colle-les entre les guillemets :
+   ```js
+   supabaseUrl: 'https://xxxx.supabase.co',
+   supabaseAnonKey: 'eyJ…',
+   ```
+5. (Conseillé) **Authentication › Sign In / Providers › Email** : décoche « Confirm email » pour ne pas avoir à cliquer un lien à l'inscription. Sinon, après « Créer un compte », ouvre le mail de confirmation puis reviens te connecter.
+
+Sans Supabase (config.js vide), l'app marche quand même, mais la liste reste sur l'appareil.
+
+## 3. Mettre l'app en ligne (Netlify)
+1. Va sur https://app.netlify.com/drop et crée un compte.
+2. Glisse **le dossier `generique` entier** dans la page. Netlify te donne une adresse du type `https://nom-au-hasard.netlify.app` (renommable dans Site settings).
+3. Pour une mise à jour plus tard : onglet **Deploys** du site › glisse à nouveau le dossier.
+
+## 4. Installer sur tes appareils
+- **iPhone / iPad** : ouvre l'adresse dans **Safari** › bouton Partager › **Sur l'écran d'accueil**. L'app s'ouvre ensuite en plein écran comme une vraie app.
+- **PC** : dans Chrome ou Edge, icône « Installer » dans la barre d'adresse (ou simplement un favori).
+- Connecte-toi avec le même email partout : ta liste est la même sur tous les appareils (rafraîchie quand tu reviens sur l'app).
+
+## 5. Récupérer ton historique TV Time
+1. Dans TV Time : Profil › Paramètres › demande de tes données personnelles (ou via le formulaire RGPD de TV Time). Tu reçois un ZIP par mail.
+2. Décompresse-le et, dans Générique › Profil › **Importer**, choisis le fichier CSV des épisodes vus (souvent `seen_episode.csv` ou `tracking-prod-records…csv`). Tu peux en sélectionner plusieurs.
+3. L'app retrouve chaque série sur TMDB et te liste à la fin celles qu'elle n'a pas trouvées (à ajouter à la main).
+
+Si l'import dit « aucune colonne reconnue », envoie-moi la première ligne du fichier (les noms de colonnes) et j'adapterai.
+
+## Lien avec le lecteur IPTV
+Profil › **Lecteur IPTV** affiche l'adresse, la clé publique et un jeton personnel. Le lecteur pourra appeler :
+
+```
+POST {Adresse}/rest/v1/rpc/iptv_mark_watched
+apikey: {Clé publique}
+Authorization: Bearer {Clé publique}
+Content-Type: application/json
+
+{"p_token":"{Jeton}","p_type":"tv","p_tmdb_id":95396,"p_season":2,"p_episode":4,"p_title":"Severance"}
+```
+(`"p_type":"movie"` sans saison ni épisode pour un film). La partie côté lecteur IPTV reste à coder.
+
+## Ce qui n'est pas possible
+- **Notifications push** « nouvel épisode » quand l'app est fermée : il faudrait un serveur qui tourne en permanence. À la place : badge rouge sur « À voir », étiquette « Nouvel épisode » et onglet Calendrier.
+- Les dates et épisodes viennent de TMDB : s'ils manquent pour une série très récente, c'est que TMDB ne les a pas encore.
