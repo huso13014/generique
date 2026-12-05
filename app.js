@@ -367,7 +367,8 @@ function vProfile(out) {
    <details style="margin-top:12px"><summary class="mut" style="cursor:pointer">Coller une sauvegarde de la première version</summary><textarea class="field" id="impt" style="margin-top:8px"></textarea><div class="acts"><button class="sec" data-act="importtext">Importer le texte</button></div></details>
    <p class="mut" id="impst" style="margin-top:10px" role="status">${esc(S.ui.imp || '')}</p></div>
   <div class="panel"><h4>Sauvegarde</h4><p class="mut">Télécharge toute ta liste (séries, épisodes vus, notes) dans un fichier.</p><button class="sec" data-act="export">Télécharger ma sauvegarde</button></div>
-  <div class="acts">${cloud ? '<button class="ghost" data-act="logout">Se déconnecter</button>' : (CONFIG.supabaseUrl ? '<button class="sec" data-act="login">Se connecter pour synchroniser</button>' : '<span class="mut">Synchronisation entre appareils : renseigne Supabase dans config.js (voir le guide).</span>')}</div>`;
+  <div class="acts">${cloud ? '<button class="ghost" data-act="logout">Se déconnecter</button>' : (CONFIG.supabaseUrl ? '<button class="sec" data-act="login">Se connecter pour synchroniser</button>' : '<span class="mut">Synchronisation entre appareils : renseigne Supabase dans config.js (voir le guide).</span>')}</div>
+  <p class="mut" style="margin-top:28px">Données et images : <a href="https://www.themoviedb.org" target="_blank" rel="noopener">TMDB</a>. Ce produit utilise l’API TMDB mais n’est ni approuvé ni certifié par TMDB.</p>`;
   $('#fkey').onsubmit = async e => {
     e.preventDefault(); const v = $('#key').value.trim(); if (!v) return;
     S.settings.tmdb_key = v; tmCache.clear();
