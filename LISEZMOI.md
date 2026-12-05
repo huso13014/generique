@@ -41,7 +41,7 @@ Si l'import dit « aucune colonne reconnue », envoie-moi la première ligne du 
 Profil › **Lecteur IPTV** affiche l'adresse, la clé publique et un jeton personnel. Le lecteur pourra appeler :
 
 ```
-POST {Adresse}/rest/v1/rpc/iptv_mark_watched
+POST {Adresse}/rest/v1/rpc/gen_iptv_mark_watched
 apikey: {Clé publique}
 Authorization: Bearer {Clé publique}
 Content-Type: application/json

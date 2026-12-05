@@ -110,22 +110,22 @@ const Cloud = {
   sb: null,
   async all(t) { const out = []; for (let i = 0; ; i += 1000) { const { data, error } = await this.sb.from(t).select('*').range(i, i + 999); if (error) throw error; out.push(...data); if (data.length < 1000) break; } return out; },
   async load() {
-    const [shows, eps, st] = await Promise.all([this.all('shows'), this.all('episodes'), this.sb.from('settings').select('*').maybeSingle()]);
+    const [shows, eps, st] = await Promise.all([this.all('gen_shows'), this.all('gen_episodes'), this.sb.from('gen_settings').select('*').maybeSingle()]);
     let settings = st.data;
-    if (!settings) { const r = await this.sb.from('settings').insert({ user_id: S.user.id }).select().single(); if (r.error) throw r.error; settings = r.data; }
+    if (!settings) { const r = await this.sb.from('gen_settings').insert({ user_id: S.user.id }).select().single(); if (r.error) throw r.error; settings = r.data; }
     return { shows, eps, settings };
   },
-  async saveShow(r) { const { error } = await this.sb.from('shows').upsert({ ...rowOut(r), user_id: S.user.id }); if (error) throw error; },
+  async saveShow(r) { const { error } = await this.sb.from('gen_shows').upsert({ ...rowOut(r), user_id: S.user.id }); if (error) throw error; },
   async deleteShow(r) {
-    if (r.type === 'tv') { const a = await this.sb.from('episodes').delete().eq('tmdb_id', r.tmdb_id); if (a.error) throw a.error; }
-    const { error } = await this.sb.from('shows').delete().match({ type: r.type, tmdb_id: r.tmdb_id }); if (error) throw error;
+    if (r.type === 'tv') { const a = await this.sb.from('gen_episodes').delete().eq('tmdb_id', r.tmdb_id); if (a.error) throw a.error; }
+    const { error } = await this.sb.from('gen_shows').delete().match({ type: r.type, tmdb_id: r.tmdb_id }); if (error) throw error;
   },
-  async addEps(list) { for (let i = 0; i < list.length; i += 500) { const { error } = await this.sb.from('episodes').upsert(list.slice(i, i + 500).map(x => ({ ...x, user_id: S.user.id }))); if (error) throw error; } },
+  async addEps(list) { for (let i = 0; i < list.length; i += 500) { const { error } = await this.sb.from('gen_episodes').upsert(list.slice(i, i + 500).map(x => ({ ...x, user_id: S.user.id }))); if (error) throw error; } },
   async delEps(id, list) {
     const by = {}; for (const x of list) (by[x.season] ||= []).push(x.episode);
-    for (const [s, e] of Object.entries(by)) { const { error } = await this.sb.from('episodes').delete().eq('tmdb_id', id).eq('season', +s).in('episode', e); if (error) throw error; }
+    for (const [s, e] of Object.entries(by)) { const { error } = await this.sb.from('gen_episodes').delete().eq('tmdb_id', id).eq('season', +s).in('episode', e); if (error) throw error; }
   },
-  async saveSettings(patch) { const { error } = await this.sb.from('settings').update(patch).eq('user_id', S.user.id); if (error) throw error; },
+  async saveSettings(patch) { const { error } = await this.sb.from('gen_settings').update(patch).eq('user_id', S.user.id); if (error) throw error; },
 };
 let B = Local;
 const fail = e => { console.error(e); toast(navigator.onLine ? 'Enregistrement impossible : réessaie dans un instant' : 'Hors connexion : changement non enregistré'); };
