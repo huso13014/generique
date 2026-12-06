@@ -39,7 +39,9 @@ const S = {
   ui: { seg: 'tv', filt: 'all', sort: 'recent', q: '', dq: '', open: null, back: [], openSeasons: new Set(), hist: 60, year: new Date().getFullYear(), epEdit: null },
   seasonCache: new Map(), // 'id:n' -> épisodes TMDB
   extras: new Map(),      // 'tv:123' -> {cast, trailer, prov}
+  avail: new Set(),       // 'tv:123' : titres trouvés dans le catalogue du lecteur IPTV
 };
+const onIptv = r => S.avail.has(kShow(r.type, r.tmdb_id));
 const kShow = (type, id) => type + ':' + id;
 const kEp = (id, s, e) => `${id}:${s}:${e}`;
 const epMap = id => { let m = S.eps.get(id); if (!m) S.eps.set(id, m = new Map()); return m; };
@@ -127,7 +129,7 @@ const rowIn = r => ({ type: r.type, tmdb_id: +r.tmdb_id, data: r.data || {}, fav
 
 const Local = {
   key: 'generique2',
-  async load() { let d = {}; try { d = JSON.parse(localStorage.getItem(this.key) || '{}'); } catch { } return { shows: d.shows || [], eps: d.eps || [], settings: d.settings || {}, shared: [] }; },
+  async load() { let d = {}; try { d = JSON.parse(localStorage.getItem(this.key) || '{}'); } catch { } return { shows: d.shows || [], eps: d.eps || [], settings: d.settings || {}, shared: [], avail: d.avail || [] }; },
   dump() { try { localStorage.setItem(this.key, JSON.stringify({ shows: rows().map(rowOut), eps: allEps(), settings: S.settings })); } catch { toast('Stockage de l’appareil plein'); } },
   async saveShow() { this.dump(); }, async deleteShow() { this.dump(); }, async addEps() { this.dump(); }, async delEps() { this.dump(); }, async saveSettings() { this.dump(); }, async saveEpMeta() { this.dump(); },
 };
@@ -135,10 +137,10 @@ const Cloud = {
   sb: null,
   async all(t, q = x => x) { const out = []; for (let i = 0; ; i += 1000) { const { data, error } = await q(this.sb.from(t).select('*')).range(i, i + 999); if (error) throw error; out.push(...data); if (data.length < 1000) break; } return out; },
   async load() {
-    const [shows, eps, st, shared] = await Promise.all([this.all('gen_shows'), this.all('gen_episodes', q => q.eq('user_id', S.user.id)), this.sb.from('gen_settings').select('*').maybeSingle(), this.loadShared().catch(() => [])]);
+    const [shows, eps, st, shared, avail] = await Promise.all([this.all('gen_shows'), this.all('gen_episodes', q => q.eq('user_id', S.user.id)), this.sb.from('gen_settings').select('*').maybeSingle(), this.loadShared().catch(() => []), this.all('gen_iptv_avail').catch(() => [])]);
     let settings = st.data;
     if (!settings) { const r = await this.sb.from('gen_settings').insert({ user_id: S.user.id }).select().single(); if (r.error) throw r.error; settings = r.data; }
-    return { shows, eps, settings, shared };
+    return { shows, eps, settings, shared, avail: avail.map(a => kShow(a.type, a.tmdb_id)) };
   },
   async loadShared() {
     const [l, m, i] = await Promise.all([this.sb.from('gen_lists').select('*').order('created_at'), this.sb.from('gen_list_members').select('*'), this.all('gen_list_items')]);
@@ -167,7 +169,9 @@ function saveShowSoon(r, ms = 700) {
   if (B === Local) Local.dump();
 }
 
-function ingest({ shows, eps, settings, shared }) {
+function ingest({ shows, eps, settings, shared, avail }) {
+  S.avail = new Set(avail || []);
+  S.iptvSeen = settings.iptv_seen_at || null;
   S.shows = new Map(shows.map(rowIn).map(r => [kShow(r.type, r.tmdb_id), r]));
   S.eps = new Map(); S.epMeta = new Map();
   for (const x of eps) {
@@ -279,7 +283,7 @@ const Push = {
 function poster(r, { size = 'w342', badges = true } = {}) {
   const d = r.data || {}, st = S.shows.has(kShow(r.type, r.tmdb_id)) ? status(r) : '';
   return `<div class="po">${d.poster ? `<img loading="lazy" src="${IMG}${size}${esc(d.poster)}" alt="">` : `<div class="fb" style="--h:${hue(d.title)}">${esc(d.title)}</div>`}
-  ${badges && (st === 'done' || st === 'uptodate') ? `<span class="tick">${ic.check}</span>` : ''}${badges && st && isNew(r) ? '<span class="new">Nouveau</span>' : ''}${badges && r.fav ? `<span class="heart">${ic.heart}</span>` : ''}</div>`;
+  ${badges && (st === 'done' || st === 'uptodate') ? `<span class="tick">${ic.check}</span>` : ''}${badges && st && isNew(r) ? '<span class="new">Nouveau</span>' : ''}${badges && r.fav ? `<span class="heart">${ic.heart}</span>` : ''}${badges && onIptv(r) ? '<span class="iptv" title="Dans ton lecteur IPTV">IPTV</span>' : ''}</div>`;
 }
 function card(r, meta) {
   const inList = S.shows.has(kShow(r.type, r.tmdb_id));
@@ -317,7 +321,7 @@ function vWatch(out) {
   ${!L.length ? (S.settings.tmdb_key ? empty('Ta liste est vide. Cherche une série ou un film pour commencer.') : needKey()) : ''}
   ${up.length ? `<div class="up">${up.map(r => {
     const n = nextUp(r), d = r.data, left = airedTotal(d) - seenCount(r), img = d.backdrop ? `<img loading="lazy" src="${IMG}w780${esc(d.backdrop)}" alt="">` : `<div class="fb" style="--h:${hue(d.title)}"></div>`;
-    return `<div class="uc">${img}${isNew(r) ? '<span class="flag">Nouvel épisode</span>' : ''}<div class="in" data-act="open" data-type="tv" data-id="${r.tmdb_id}"><div class="t">${esc(d.title)}</div><div class="ep"><b>${SE(n.s, n.e)}</b></div><small>Reste ${plural(left, 'épisode')} · ${dur(remaining(r))}</small><div class="bar"><i style="width:${pct(r)}%"></i></div></div><button class="seen" data-act="next" data-id="${r.tmdb_id}" aria-label="J’ai vu ${esc(d.title)} ${SE(n.s, n.e)}">${ic.check}</button></div>`;
+    return `<div class="uc">${img}${isNew(r) ? '<span class="flag">Nouvel épisode</span>' : ''}${onIptv(r) ? '<span class="iptv">IPTV</span>' : ''}<div class="in" data-act="open" data-type="tv" data-id="${r.tmdb_id}"><div class="t">${esc(d.title)}</div><div class="ep"><b>${SE(n.s, n.e)}</b></div><small>Reste ${plural(left, 'épisode')} · ${dur(remaining(r))}</small><div class="bar"><i style="width:${pct(r)}%"></i></div></div><button class="seen" data-act="next" data-id="${r.tmdb_id}" aria-label="J’ai vu ${esc(d.title)} ${SE(n.s, n.e)}">${ic.check}</button></div>`;
   }).join('')}</div>` : ''}
   ${soon.length ? `<h3>À finir ce week-end <small>moins de 5 h pour être à jour</small></h3><div class="shelf">${soon.map(r => card(r, `${dur(remaining(r))} restantes`)).join('')}</div>` : ''}
   ${notStarted.length ? `<h3>Pas encore commencées <small>${notStarted.length}</small></h3><div class="shelf">${notStarted.map(r => card(r)).join('')}</div>` : ''}
@@ -361,10 +365,10 @@ function vList(out, keep) {
   const tv = U.seg === 'tv', all = rows().filter(r => r.type === U.seg);
   const custom = [...new Set(rows().flatMap(r => r.lists))].sort((a, b) => a.localeCompare(b, 'fr'));
   const opts = (tv ? [['all', 'Toutes'], ['watching', 'En cours'], ['plan', 'À commencer'], ['uptodate', 'À jour'], ['done', 'Terminées'], ['dropped', 'Abandonnées']] : [['all', 'Tous'], ['plan', 'À voir'], ['done', 'Vus']])
-    .concat([['fav', 'Favoris']], S.settings.providers.length ? [['mine', 'Sur mes abonnements']] : [], custom.map(c => ['l:' + c, c]));
+    .concat([['fav', 'Favoris']], S.avail.size ? [['iptv', 'Sur mon IPTV']] : [], S.settings.providers.length ? [['mine', 'Sur mes abonnements']] : [], custom.map(c => ['l:' + c, c]));
   if (!opts.some(o => o[0] === U.filt)) U.filt = 'all';
   $('#lchips').innerHTML = opts.map(([k, l]) => `<button class="chip" data-act="filt" data-k="${esc(k)}" aria-pressed="${U.filt === k}">${esc(l)}</button>`).join('');
-  let arr = all.filter(r => U.filt === 'all' ? true : U.filt === 'fav' ? r.fav : U.filt === 'mine' ? onMyServices(r) : U.filt.startsWith('l:') ? r.lists.includes(U.filt.slice(2)) : status(r) === U.filt);
+  let arr = all.filter(r => U.filt === 'all' ? true : U.filt === 'fav' ? r.fav : U.filt === 'mine' ? onMyServices(r) : U.filt === 'iptv' ? onIptv(r) : U.filt.startsWith('l:') ? r.lists.includes(U.filt.slice(2)) : status(r) === U.filt);
   if (U.q) { const q = U.q.toLowerCase(); arr = arr.filter(r => r.data.title.toLowerCase().includes(q) || (r.data.original || '').toLowerCase().includes(q)); }
   const sorters = { recent: (a, b) => (b.last_at || b.added_at) > (a.last_at || a.added_at) ? 1 : -1, az: (a, b) => a.data.title.localeCompare(b.data.title, 'fr'), rating: (a, b) => b.rating - a.rating, added: (a, b) => b.added_at > a.added_at ? 1 : -1, left: (a, b) => remaining(a) - remaining(b) };
   arr.sort(sorters[U.sort] || sorters.recent);
@@ -415,22 +419,44 @@ async function discResults() {
     }
     box.innerHTML = '<p class="mut"><span class="spin"></span> Chargement des suggestions…</p>';
     const pv = S.settings.providers.join('|');
-    const seeds = rows().filter(r => r.fav || r.rating >= 4 || status(r) === 'watching').sort((a, b) => (b.rating + b.fav * 3) - (a.rating + a.fav * 3)).slice(0, 4);
+    // Goûts : ma note du titre, sinon la moyenne de mes notes d'épisodes ; favoris = 4,5
+    const taste = rows().map(r => ({ r, t: tasteOf(r) })).filter(x => x.t);
+    const liked = taste.filter(x => x.t >= 4).sort((a, b) => (b.t - a.t) || ((b.r.last_at || '') > (a.r.last_at || '') ? 1 : -1)).map(x => x.r);
+    const disliked = taste.filter(x => x.t <= 2).map(x => x.r).slice(0, 3);
+    const byNotes = liked.length > 0;
+    const seeds = byNotes ? liked.slice(0, 6) : rows().filter(r => status(r) === 'watching').sort((a, b) => (b.last_at || '') > (a.last_at || '') ? 1 : -1).slice(0, 4);
     const [trend, svcTv, svcMv, ...recs] = await Promise.all([tm('/trending/all/week'),
       pv ? tm('/discover/tv', { with_watch_providers: pv, watch_region: 'FR', sort_by: 'popularity.desc' }) : { results: [] },
       pv ? tm('/discover/movie', { with_watch_providers: pv, watch_region: 'FR', sort_by: 'popularity.desc' }) : { results: [] },
-      ...seeds.map(r => tm(`/${r.type}/${r.tmdb_id}/recommendations`).catch(() => ({ results: [] })))]);
+      ...[...seeds, ...disliked].map(r => tm(`/${r.type}/${r.tmdb_id}/recommendations`).catch(() => ({ results: [] })))]);
     if (seq !== dSeq) return;
     const seen = new Set(), pick = (list, t) => list.map(x => fromSearch({ ...x, media_type: x.media_type || t || (x.first_air_date !== undefined ? 'tv' : 'movie') })).filter(x => (x.type === 'tv' || x.type === 'movie') && !S.shows.has(kShow(x.type, x.tmdb_id)) && !seen.has(x.type + x.tmdb_id) && seen.add(x.type + x.tmdb_id));
-    const rec = pick(recs.flatMap((j, i) => j.results.slice(0, 8).map(x => ({ ...x, media_type: x.media_type || seeds[i].type }))));
+    // score : recommandé par plusieurs titres aimés, et bien placé, passe devant ; ce qui ressemble à ce que je n'ai pas aimé recule
+    const sc = new Map(), why = new Map(), info = new Map();
+    recs.slice(0, seeds.length).forEach((j, i) => j.results.slice(0, 20).forEach((x, pos) => {
+      const t = x.media_type || seeds[i].type, k = t + ':' + x.id;
+      sc.set(k, (sc.get(k) || 0) + (tasteOf(seeds[i]) || 3) * (1 - pos / 25) + (x.vote_average || 0) / 20);
+      if (!why.has(k)) why.set(k, seeds[i].data.title); if (!info.has(k)) info.set(k, { ...x, media_type: t });
+    }));
+    recs.slice(seeds.length).forEach((j, i) => j.results.slice(0, 20).forEach(x => { const k = (x.media_type || disliked[i].type) + ':' + x.id; if (sc.has(k)) sc.set(k, sc.get(k) - 3); }));
+    const rec = pick([...sc].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([k]) => info.get(k)));
     const stv = pick(svcTv.results, 'tv').slice(0, 20), smv = pick(svcMv.results, 'movie').slice(0, 20);
     const tr = pick(trend.results);
-    box.innerHTML = `${rec.length ? `<h3>Pour toi <small>d’après ${esc(seeds.map(s => s.data.title).slice(0, 2).join(', '))}${seeds.length > 2 ? '…' : ''}</small></h3><div class="shelf">${rec.slice(0, 20).map(tile).join('')}</div>` : ''}
+    const recTile = x => { const w = why.get(kShow(x.type, x.tmdb_id)); return tile(x).replace('</button>', w ? `<span class="why">Car tu as aimé ${esc(w)}</span></button>` : '</button>'); };
+    box.innerHTML = `${rec.length ? `<h3>Pour toi <small>${byNotes ? 'd’après tes notes' : `d’après ${esc(seeds.map(s => s.data.title).slice(0, 2).join(', '))}${seeds.length > 2 ? '…' : ''}`}</small></h3><div class="shelf">${rec.slice(0, 24).map(byNotes ? recTile : tile).join('')}</div>` : ''}
+      ${!byNotes && rows().length ? '<p class="mut">Note des séries, des films ou des épisodes (4 ou 5 étoiles) pour des suggestions faites pour toi.</p>' : ''}
       ${stv.length ? `<h3>Séries sur tes plateformes</h3><div class="shelf">${stv.map(tile).join('')}</div>` : ''}
       ${smv.length ? `<h3>Films sur tes plateformes</h3><div class="shelf">${smv.map(tile).join('')}</div>` : ''}
       ${!pv ? '<p class="mut" style="margin-top:20px">Choisis tes abonnements dans Profil pour voir ce qui est disponible chez toi.</p>' : ''}
       <h3>Tendances de la semaine</h3><div class="grid">${tr.map(tile).join('')}</div>`;
   } catch (e) { if (seq === dSeq) box.innerHTML = `<p class="mut">${/401/.test(e.message) ? 'Ta clé TMDB est refusée : vérifie-la dans Profil.' : 'TMDB ne répond pas. Vérifie ta connexion.'}</p>`; }
+}
+
+/* goût pour un titre (1 à 5) : ma note, sinon la moyenne de mes notes d'épisodes (2 au moins), sinon favori = 4,5 */
+function tasteOf(r) {
+  if (r.rating) return r.rating;
+  if (r.type === 'tv') { let n = 0, t = 0; for (const [k, m] of S.epMeta) if (m.r && k.startsWith(r.tmdb_id + ':')) { n++; t += m.r; } if (n >= 2) return t / n; }
+  return r.fav ? 4.5 : 0;
 }
 
 /* ---------- profil : stats, bilan, historique, réglages */
@@ -509,7 +535,8 @@ function vProfile(out) {
    <p class="mut" style="margin:8px 0 0"><a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">Ouvrir la page des clés TMDB</a></p></div>
   ${S.settings.tmdb_key ? '<div class="panel"><h4>Mes abonnements</h4><p class="mut">Coche tes plateformes : elles ressortent sur les fiches, dans le filtre « Sur mes abonnements » et dans Découvrir.</p><div class="pchips" id="provs"><span class="spin"></span></div></div>' : ''}
   ${cloud() ? '<div class="panel"><h4>Notifications</h4><div id="pushp"><span class="spin"></span></div></div>' : ''}
-  ${cloud() ? `<div class="panel"><h4>Lecteur IPTV</h4><p class="mut">Pour que le lecteur IPTV coche tout seul les épisodes que tu regardes, colle ces trois valeurs dans ses réglages. Garde le jeton pour toi : il permet d’ajouter des épisodes vus à ta liste.</p>
+  ${cloud() ? `<div class="panel"><h4>Lecteur IPTV</h4><p class="mut">Pour que le lecteur IPTV coche tout seul les épisodes que tu regardes, colle ces trois valeurs dans ses réglages (Réglages › Avancé › Suivi des séries), sur un seul appareil : les autres les reçoivent par la synchro. Garde le jeton pour toi : il permet de lire ta liste et d’y cocher des épisodes.</p>
+   <p class="mut">${S.iptvSeen ? `Dernier passage du lecteur : ${esc(new Date(S.iptvSeen).toLocaleString('fr-FR', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }))} · ${plural(S.avail.size, 'titre')} de ta liste trouvé${S.avail.size > 1 ? 's' : ''} dans son catalogue.` : 'Le lecteur ne s’est pas encore connecté.'}</p>
    ${[['Adresse', CONFIG.supabaseUrl], ['Clé publique', CONFIG.supabaseAnonKey], ['Jeton', S.settings.sync_token]].map(([l, v]) => `<div class="mut" style="margin-top:10px">${l}</div><div class="kv"><code>${esc(v)}</code><button class="sec" data-act="copy" data-v="${esc(v)}">Copier</button></div>`).join('')}
    <div class="acts"><button class="ghost danger" data-act="regen">Changer le jeton</button></div></div>` : ''}
   <div class="panel"><h4>Importer</h4><p class="mut">Accepte : l’export de TV Time (fichiers CSV de ta demande de données, celui des épisodes vus), une sauvegarde de Générique, ou celle de la première version sur Claude. Les titres sont retrouvés sur TMDB.</p>
@@ -618,6 +645,7 @@ function renderTitle(sh, o) {
    ${inList && !tv && r.watched_at ? `<p>Vu le ${fmt(r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })}</p>` : ''}
    ${!tv && d.release && daysFrom(d.release) > 0 ? `<p>Sortie le ${fmt(d.release, { day: 'numeric', month: 'long', year: 'numeric' })}</p>` : ''}
    ${d.overview ? `<p>${esc(d.overview)}</p>` : ''}
+   ${onIptv(r) ? `<p class="iptvline"><span class="iptv">IPTV</span> Disponible dans ton lecteur IPTV</p>` : ''}
    ${prov && (prov.s.length || prov.r.length || prov.b.length) ? `<div class="where"><h3 style="margin-top:18px">Où regarder <small>en France</small></h3>
      ${prov.s.length ? `<div class="wrow"><span class="mut">Streaming</span><div>${provLogos(prov.s)}</div></div>` : ''}
      ${prov.r.length ? `<div class="wrow"><span class="mut">Location</span><div>${provLogos(prov.r, false)}</div></div>` : ''}
@@ -865,7 +893,7 @@ async function start() {
       S.user = session.user; S.mode = 'cloud'; B = Cloud;
       try { const c = JSON.parse(localStorage.getItem('generique-cache-' + S.user.id) || 'null'); if (c) { ingest(c); render(); } } catch { }
       await reload();
-      const cacheSave = () => { try { localStorage.setItem('generique-cache-' + S.user.id, JSON.stringify({ shows: rows().map(rowOut), eps: allEps(), settings: S.settings, shared: S.shared })); } catch { } };
+      const cacheSave = () => { try { localStorage.setItem('generique-cache-' + S.user.id, JSON.stringify({ shows: rows().map(rowOut), eps: allEps(), settings: { ...S.settings, iptv_seen_at: S.iptvSeen }, shared: S.shared, avail: [...S.avail] })); } catch { } };
       cacheSave(); addEventListener('pagehide', cacheSave); document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') cacheSave(); });
       return;
     } catch (e) {

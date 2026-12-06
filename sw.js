@@ -1,5 +1,5 @@
 // Service worker : l'app s'ouvre même hors connexion, et les affiches déjà vues restent en cache.
-const V = 'generique-v2';
+const V = 'generique-v3';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './config.js', './manifest.webmanifest', './icon-192.png'];
 
 self.addEventListener('install', e => {

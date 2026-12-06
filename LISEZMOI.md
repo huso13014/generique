@@ -52,8 +52,14 @@ Content-Type: application/json
 
 Dans le lecteur IPTV : Réglages › Services › **Suivi des séries (Générique)**, colle les trois valeurs puis « Enregistrer et tester ». Chaque épisode ou film fini (93 % vu, ou moins de 30 s restantes) est alors coché ; sans réseau, l'envoi est gardé et renvoyé plus tard.
 
+### Dans l'autre sens (v3, `gen-v3.sql`)
+Le lecteur lit aussi ta liste toutes les 30 minutes (fonction `gen_iptv_state`) :
+- il dit à Générique quels titres de ta liste sont dans le catalogue de ton fournisseur (`gen_iptv_set_avail`) : badge **IPTV** sur les affiches, filtre « Sur mon IPTV » dans Ma liste ;
+- les films et épisodes cochés dans Générique apparaissent vus dans le lecteur (les épisodes quand tu ouvres la fiche de la série) ;
+- l'accueil du lecteur affiche la rangée **À voir dans Générique** (tes séries en cours trouvées dans le catalogue).
+
 ## Notifications « nouvel épisode »
-Profil › Notifications › **Activer sur cet appareil** (sur iPhone/iPad : seulement depuis l'app ajoutée à l'écran d'accueil). Supabase vérifie les sorties à 8 h, 13 h, 18 h et 22 h (heure de Paris) via la fonction `gen-notify` et la tâche `pg_cron` « gen-notify » (`gen-cron.sql`). Les clés de notification sont dans le coffre-fort Supabase (Vault : `gen_vapid_public`, `gen_vapid_private`, `gen_cron_cle`).
+Profil › Notifications › **Activer sur cet appareil** (sur iPhone/iPad : seulement depuis l'app ajoutée à l'écran d'accueil). Supabase vérifie les sorties (épisodes, et pour les films « à voir » : sortie au cinéma ou en VOD le jour même, arrivée sur une de tes plateformes) à 8 h, 13 h, 18 h et 22 h (heure de Paris) via la fonction `gen-notify` et la tâche `pg_cron` « gen-notify » (`gen-cron.sql`). Les clés de notification sont dans le coffre-fort Supabase (Vault : `gen_vapid_public`, `gen_vapid_private`, `gen_cron_cle`).
 
 ## Listes partagées
 Ma liste › **Partagées** : crée une liste, puis invite quelqu'un par son email. Les inscriptions étant fermées sur le projet, crée d'abord son compte dans Supabase › Authentication › Users › **Add user**.
