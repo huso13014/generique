@@ -48,7 +48,9 @@ Content-Type: application/json
 
 {"p_token":"{Jeton}","p_type":"tv","p_tmdb_id":95396,"p_season":2,"p_episode":4,"p_title":"Severance"}
 ```
-(`"p_type":"movie"` sans saison ni épisode pour un film). La partie côté lecteur IPTV reste à coder.
+(`"p_type":"movie"` sans saison ni épisode pour un film).
+
+Dans le lecteur IPTV : Réglages › Services › **Suivi des séries (Générique)**, colle les trois valeurs puis « Enregistrer et tester ». Chaque épisode ou film fini (93 % vu, ou moins de 30 s restantes) est alors coché ; sans réseau, l'envoi est gardé et renvoyé plus tard.
 
 ## Notifications « nouvel épisode »
 Profil › Notifications › **Activer sur cet appareil** (sur iPhone/iPad : seulement depuis l'app ajoutée à l'écran d'accueil). Supabase vérifie les sorties à 8 h, 13 h, 18 h et 22 h (heure de Paris) via la fonction `gen-notify` et la tâche `pg_cron` « gen-notify » (`gen-cron.sql`). Les clés de notification sont dans le coffre-fort Supabase (Vault : `gen_vapid_public`, `gen_vapid_private`, `gen_cron_cle`).
