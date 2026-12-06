@@ -50,6 +50,11 @@ Content-Type: application/json
 ```
 (`"p_type":"movie"` sans saison ni épisode pour un film). La partie côté lecteur IPTV reste à coder.
 
+## Notifications « nouvel épisode »
+Profil › Notifications › **Activer sur cet appareil** (sur iPhone/iPad : seulement depuis l'app ajoutée à l'écran d'accueil). Supabase vérifie les sorties à 8 h, 13 h, 18 h et 22 h (heure de Paris) via la fonction `gen-notify` et la tâche `pg_cron` « gen-notify » (`gen-cron.sql`). Les clés de notification sont dans le coffre-fort Supabase (Vault : `gen_vapid_public`, `gen_vapid_private`, `gen_cron_cle`).
+
+## Listes partagées
+Ma liste › **Partagées** : crée une liste, puis invite quelqu'un par son email. Les inscriptions étant fermées sur le projet, crée d'abord son compte dans Supabase › Authentication › Users › **Add user**.
+
 ## Ce qui n'est pas possible
-- **Notifications push** « nouvel épisode » quand l'app est fermée : il faudrait un serveur qui tourne en permanence. À la place : badge rouge sur « À voir », étiquette « Nouvel épisode » et onglet Calendrier.
 - Les dates et épisodes viennent de TMDB : s'ils manquent pour une série très récente, c'est que TMDB ne les a pas encore.
