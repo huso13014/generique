@@ -67,7 +67,7 @@ end $$;
 revoke all on function public.gen_iptv_mark_watched(uuid, text, int, int, int, text) from public;
 grant execute on function public.gen_iptv_mark_watched(uuid, text, int, int, int, text) to anon, authenticated;
 
--- gen_iptv_state renvoie aussi views et rewatch (le lecteur affiche « vu 2 fois », « revisionnage »).
+-- gen_iptv_state renvoie aussi views, rewatch et ma note (le lecteur affiche « vu 2 fois », « revisionnage »).
 create or replace function public.gen_iptv_state(p_token uuid)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare uid uuid;
@@ -80,7 +80,7 @@ begin
         'type', type, 'id', tmdb_id, 'title', data->>'title', 'original', data->>'original', 'year', data->>'year',
         'poster', data->>'poster', 'seasons', data->'seasons', 'last_air', data->'last_air',
         'dropped', dropped, 'watched', watched_at is not null, 'last_at', last_at, 'added_at', added_at,
-        'views', views, 'rewatch', rewatch is not null)), '[]'::jsonb)
+        'views', views, 'rewatch', rewatch is not null, 'rating', rating)), '[]'::jsonb)
       from gen_shows where user_id = uid),
     'eps', (select coalesce(jsonb_agg(jsonb_build_array(tmdb_id, season, episode)), '[]'::jsonb)
       from gen_episodes where user_id = uid));
@@ -88,3 +88,21 @@ end $$;
 
 revoke all on function public.gen_iptv_state(uuid) from public;
 grant execute on function public.gen_iptv_state(uuid) to anon, authenticated;
+
+-- Ma note (0 à 5 étoiles) mise dans le lecteur IPTV. Le titre est ajouté à ma liste s'il n'y est pas.
+-- corps : {"p_token":"…","p_type":"movie","p_tmdb_id":693134,"p_rating":4,"p_title":"Dune"}
+create or replace function public.gen_iptv_rate(p_token uuid, p_type text, p_tmdb_id int, p_rating int, p_title text default null)
+returns text language plpgsql security definer set search_path = public as $$
+declare uid uuid;
+begin
+  select user_id into uid from gen_settings where sync_token = p_token;
+  if uid is null then raise exception 'jeton inconnu'; end if;
+  if p_type not in ('tv','movie') then raise exception 'type invalide'; end if;
+  insert into gen_shows (user_id, type, tmdb_id, data, rating)
+  values (uid, p_type, p_tmdb_id, jsonb_build_object('title', coalesce(p_title, '')), greatest(0, least(5, p_rating)))
+  on conflict (user_id, type, tmdb_id) do update set rating = greatest(0, least(5, p_rating));
+  return 'ok';
+end $$;
+
+revoke all on function public.gen_iptv_rate(uuid, text, int, int, text) from public;
+grant execute on function public.gen_iptv_rate(uuid, text, int, int, text) to anon, authenticated;
