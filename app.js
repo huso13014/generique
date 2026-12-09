@@ -57,6 +57,10 @@ function aired(d) { // [[saison, épisodes déjà diffusés]]
 }
 const airedTotal = d => aired(d).reduce((a, [, c]) => a + c, 0);
 function seenCount(r) { const m = S.eps.get(r.tmdb_id); if (!m) return 0; let n = 0; for (const [s, c] of aired(r.data)) for (let e = 1; e <= c; e++) if (m.has(s + ':' + e)) n++; return n; }
+// « Revoir » : r.rewatch = {since, eps: ["s:e", …]} pendant un revisionnage ; r.views = visionnages en plus du premier
+function rwNext(r) { const k = new Set(r.rewatch?.eps || []); for (const [s, c] of aired(r.data)) for (let e = 1; e <= c; e++) if (!k.has(s + ':' + e)) return { s, e }; return null; }
+const rwSeen = r => { const k = new Set(r.rewatch?.eps || []); let n = 0; for (const [s, c] of aired(r.data)) for (let e = 1; e <= c; e++) if (k.has(s + ':' + e)) n++; return n; };
+const fois = n => n > 1 ? ` · vue ${n} fois` : '';
 function nextUp(r) { for (const [s, c] of aired(r.data)) for (let e = 1; e <= c; e++) if (!isSeen(r.tmdb_id, s, e)) return { s, e }; return null; }
 function status(r) {
   if (r.type === 'movie') return r.watched_at ? 'done' : 'plan';
@@ -124,8 +128,9 @@ async function loadExtras(type, id) { // bande-annonce, distribution, plateforme
 
 /* ================================================================ stockage */
 const COLS = ['type', 'tmdb_id', 'data', 'fav', 'lists', 'rating', 'note', 'dropped', 'watched_at', 'added_at', 'last_at'];
-const rowOut = r => Object.fromEntries(COLS.map(k => [k, r[k] ?? null]));
-const rowIn = r => ({ type: r.type, tmdb_id: +r.tmdb_id, data: r.data || {}, fav: !!r.fav, lists: r.lists || [], rating: r.rating || 0, note: r.note || '', dropped: !!r.dropped, watched_at: r.watched_at || null, added_at: r.added_at || new Date().toISOString(), last_at: r.last_at || null });
+// views / rewatch (gen-v4.sql) : envoyés seulement si la base les connaît, sinon l'enregistrement échouerait
+const rowOut = r => Object.fromEntries((S.rwOK ? [...COLS, 'views', 'rewatch'] : COLS).map(k => [k, r[k] ?? null]));
+const rowIn = r => ({ type: r.type, tmdb_id: +r.tmdb_id, data: r.data || {}, fav: !!r.fav, lists: r.lists || [], rating: r.rating || 0, note: r.note || '', dropped: !!r.dropped, watched_at: r.watched_at || null, added_at: r.added_at || new Date().toISOString(), last_at: r.last_at || null, views: r.views || 0, rewatch: r.rewatch || null });
 
 const Local = {
   key: 'generique2',
@@ -172,6 +177,7 @@ function saveShowSoon(r, ms = 700) {
 function ingest({ shows, eps, settings, shared, avail }) {
   S.avail = new Set(avail || []);
   S.iptvSeen = settings.iptv_seen_at || null;
+  S.rwOK = !cloud() || shows.some(x => 'views' in x); // colonnes de gen-v4.sql présentes
   S.shows = new Map(shows.map(rowIn).map(r => [kShow(r.type, r.tmdb_id), r]));
   S.eps = new Map(); S.epMeta = new Map();
   for (const x of eps) {
@@ -212,6 +218,15 @@ async function addToList(type, id, seen = false) {
   B.saveShow(r).catch(fail);
   toast(`${data.title} ajouté${type === 'tv' ? 'e' : ''} à ta liste`);
   return r;
+}
+// Revisionnage : l'épisode suivant est revu ; le dernier termine le revisionnage (une fois de plus).
+function rwMark(r) {
+  const n = rwNext(r); if (!n) return;
+  const old = r.rewatch, oldViews = r.views || 0;
+  r.rewatch = { ...old, eps: [...(old.eps || []), n.s + ':' + n.e] }; r.last_at = new Date().toISOString();
+  if (!rwNext(r)) { r.views = oldViews + 1; r.rewatch = null; }
+  saveShowSoon(r, 0); render();
+  toast(r.rewatch ? `${r.data.title} ${SE(n.s, n.e)} revu` : `${r.data.title} revue en entier : vue ${r.views + 1} fois`, () => { r.rewatch = old; r.views = oldViews; saveShowSoon(r, 0); render(); });
 }
 async function markEps(id, list, on, quiet) {
   const m = epMap(id), now = new Date().toISOString(), ch = [];
@@ -313,15 +328,15 @@ function render() {
 
 function vWatch(out) {
   const L = rows(), tv = L.filter(r => r.type === 'tv');
-  const up = tv.filter(r => status(r) === 'watching').sort((a, b) => (isNew(b) - isNew(a)) || ((b.last_at || '') > (a.last_at || '') ? 1 : -1));
+  const up = tv.filter(r => r.rewatch ? !!rwNext(r) : status(r) === 'watching').sort((a, b) => (isNew(b) - isNew(a)) || ((b.last_at || '') > (a.last_at || '') ? 1 : -1));
   const soon = up.filter(r => remaining(r) <= 300).sort((a, b) => remaining(a) - remaining(b));
   const notStarted = tv.filter(r => status(r) === 'plan' && !r.dropped && airedTotal(r.data) > 0).sort((a, b) => b.added_at > a.added_at ? 1 : -1);
   const movies = L.filter(r => r.type === 'movie' && !r.watched_at).sort((a, b) => b.added_at > a.added_at ? 1 : -1);
   out.innerHTML = `<h2 class="v">À voir</h2><p class="sub">${up.length ? `${plural(up.length, 'série')} en cours. Touche le rond vert quand tu as fini un épisode.` : 'Aucune série en cours.'}</p>
   ${!L.length ? (S.settings.tmdb_key ? empty('Ta liste est vide. Cherche une série ou un film pour commencer.') : needKey()) : ''}
   ${up.length ? `<div class="up">${up.map(r => {
-    const n = nextUp(r), d = r.data, left = airedTotal(d) - seenCount(r), img = d.backdrop ? `<img loading="lazy" src="${IMG}w780${esc(d.backdrop)}" alt="">` : `<div class="fb" style="--h:${hue(d.title)}"></div>`;
-    return `<div class="uc">${img}${isNew(r) ? '<span class="flag">Nouvel épisode</span>' : ''}${onIptv(r) ? '<span class="iptv">IPTV</span>' : ''}<div class="in" data-act="open" data-type="tv" data-id="${r.tmdb_id}"><div class="t">${esc(d.title)}</div><div class="ep"><b>${SE(n.s, n.e)}</b></div><small>Reste ${plural(left, 'épisode')} · ${dur(remaining(r))}</small><div class="bar"><i style="width:${pct(r)}%"></i></div></div><button class="seen" data-act="next" data-id="${r.tmdb_id}" aria-label="J’ai vu ${esc(d.title)} ${SE(n.s, n.e)}">${ic.check}</button></div>`;
+    const rw = !!r.rewatch, n = rw ? rwNext(r) : nextUp(r), d = r.data, left = airedTotal(d) - (rw ? rwSeen(r) : seenCount(r)), img = d.backdrop ? `<img loading="lazy" src="${IMG}w780${esc(d.backdrop)}" alt="">` : `<div class="fb" style="--h:${hue(d.title)}"></div>`;
+    return `<div class="uc">${img}${isNew(r) ? '<span class="flag">Nouvel épisode</span>' : ''}${onIptv(r) ? '<span class="iptv">IPTV</span>' : ''}<div class="in" data-act="open" data-type="tv" data-id="${r.tmdb_id}"><div class="t">${esc(d.title)}</div><div class="ep"><b>${SE(n.s, n.e)}</b></div><small>${rw ? 'Revisionnage · ' : ''}Reste ${plural(left, 'épisode')}${rw ? '' : ' · ' + dur(remaining(r))}</small><div class="bar"><i style="width:${rw ? Math.round(100 * rwSeen(r) / (airedTotal(d) || 1)) : pct(r)}%"></i></div></div><button class="seen" data-act="next" data-id="${r.tmdb_id}" aria-label="J’ai vu ${esc(d.title)} ${SE(n.s, n.e)}">${ic.check}</button></div>`;
   }).join('')}</div>` : ''}
   ${soon.length ? `<h3>À finir ce week-end <small>moins de 5 h pour être à jour</small></h3><div class="shelf">${soon.map(r => card(r, `${dur(remaining(r))} restantes`)).join('')}</div>` : ''}
   ${notStarted.length ? `<h3>Pas encore commencées <small>${notStarted.length}</small></h3><div class="shelf">${notStarted.map(r => card(r)).join('')}</div>` : ''}
@@ -364,11 +379,11 @@ function vList(out, keep) {
   if (U.seg === 'shared') return vShared();
   const tv = U.seg === 'tv', all = rows().filter(r => r.type === U.seg);
   const custom = [...new Set(rows().flatMap(r => r.lists))].sort((a, b) => a.localeCompare(b, 'fr'));
-  const opts = (tv ? [['all', 'Toutes'], ['watching', 'En cours'], ['plan', 'À commencer'], ['uptodate', 'À jour'], ['done', 'Terminées'], ['dropped', 'Abandonnées']] : [['all', 'Tous'], ['plan', 'À voir'], ['done', 'Vus']])
+  const opts = (tv ? [['all', 'Toutes'], ['watching', 'En cours'], ['plan', 'À commencer'], ['uptodate', 'À jour'], ['done', 'Terminées'], ['dropped', 'Abandonnées']].concat(rows().some(r => r.rewatch) ? [['rewatch', 'Revisionnage']] : []) : [['all', 'Tous'], ['plan', 'À voir'], ['done', 'Vus']])
     .concat([['fav', 'Favoris']], S.avail.size ? [['iptv', 'Sur mon IPTV']] : [], S.settings.providers.length ? [['mine', 'Sur mes abonnements']] : [], custom.map(c => ['l:' + c, c]));
   if (!opts.some(o => o[0] === U.filt)) U.filt = 'all';
   $('#lchips').innerHTML = opts.map(([k, l]) => `<button class="chip" data-act="filt" data-k="${esc(k)}" aria-pressed="${U.filt === k}">${esc(l)}</button>`).join('');
-  let arr = all.filter(r => U.filt === 'all' ? true : U.filt === 'fav' ? r.fav : U.filt === 'mine' ? onMyServices(r) : U.filt === 'iptv' ? onIptv(r) : U.filt.startsWith('l:') ? r.lists.includes(U.filt.slice(2)) : status(r) === U.filt);
+  let arr = all.filter(r => U.filt === 'all' ? true : U.filt === 'fav' ? r.fav : U.filt === 'mine' ? onMyServices(r) : U.filt === 'iptv' ? onIptv(r) : U.filt.startsWith('l:') ? r.lists.includes(U.filt.slice(2)) : U.filt === 'rewatch' ? !!r.rewatch : status(r) === U.filt);
   if (U.q) { const q = U.q.toLowerCase(); arr = arr.filter(r => r.data.title.toLowerCase().includes(q) || (r.data.original || '').toLowerCase().includes(q)); }
   const sorters = { recent: (a, b) => (b.last_at || b.added_at) > (a.last_at || a.added_at) ? 1 : -1, az: (a, b) => a.data.title.localeCompare(b.data.title, 'fr'), rating: (a, b) => b.rating - a.rating, added: (a, b) => b.added_at > a.added_at ? 1 : -1, left: (a, b) => remaining(a) - remaining(b) };
   arr.sort(sorters[U.sort] || sorters.recent);
@@ -612,7 +627,7 @@ function renderPerson(sh, o) {
 }
 function renderTitle(sh, o) {
   const r = S.shows.get(kShow(o.type, o.id)) || o.tmp, inList = S.shows.has(kShow(o.type, o.id)), d = r.data, tv = o.type === 'tv';
-  const st = inList ? status(r) : '', n = tv && inList ? nextUp(r) : null, x = S.extras.get(kShow(o.type, o.id));
+  const st = inList ? status(r) : '', rw = inList && tv && !!r.rewatch, n = tv && inList ? (rw ? rwNext(r) : nextUp(r)) : null, x = S.extras.get(kShow(o.type, o.id));
   const meta = [tv ? 'Série' : 'Film', d.year, (d.genres || []).slice(0, 2).join(', '), d.network, d.runtime ? (tv ? `${d.runtime} min / ép.` : dur(d.runtime)) : '', tv ? TVST[d.status] : ''].filter(Boolean);
   const lists = [...new Set(rows().flatMap(z => z.lists))].sort((a, b) => a.localeCompare(b, 'fr'));
   const prov = x?.prov || d.prov;
@@ -637,12 +652,13 @@ function renderTitle(sh, o) {
   <div class="dh ${S.ui.trailer ? 'tr' : ''}">${poster(r, { size: 'w342' })}<div><h2>${esc(d.title || '…')}</h2><p class="mut" style="margin:6px 0 0">${esc(meta.join(' · '))}</p></div></div>
   <div class="db">
    <div class="acts">${!inList ? `<button class="pri" data-act="add">${ic.plus} Ajouter à ma liste</button>${!tv ? '<button class="sec" data-act="addseen">Déjà vu</button>' : ''}` :
-      tv ? `${n ? `<button class="pri" data-act="nextd">${ic.check} Vu ${SE(n.s, n.e)}</button>` : `<span class="sec" style="cursor:default">${esc(STL[st])}</span>`}<button class="sec ${r.fav ? 'on' : ''}" data-act="fav" aria-pressed="${r.fav}">${ic.heart} Favori</button><button class="sec" data-act="drop">${r.dropped ? 'Reprendre' : 'Abandonner'}</button>` :
-        `<button class="pri" data-act="movie">${r.watched_at ? 'Marquer comme non vu' : `${ic.check} Marquer comme vu`}</button><button class="sec ${r.fav ? 'on' : ''}" data-act="fav" aria-pressed="${r.fav}">${ic.heart} Favori</button>`}
+      tv ? `${n ? `<button class="pri" data-act="nextd">${ic.check} ${rw ? 'Revu' : 'Vu'} ${SE(n.s, n.e)}</button>` : `<span class="sec" style="cursor:default">${esc(STL[st])}</span>`}${rw ? '<button class="sec" data-act="rwstop">Arrêter de revoir</button>' : S.rwOK && !n && seenCount(r) ? '<button class="sec" data-act="rewatch">Revoir</button>' : ''}<button class="sec ${r.fav ? 'on' : ''}" data-act="fav" aria-pressed="${r.fav}">${ic.heart} Favori</button><button class="sec" data-act="drop">${r.dropped ? 'Reprendre' : 'Abandonner'}</button>` :
+        `<button class="pri" data-act="movie">${r.watched_at ? 'Marquer comme non vu' : `${ic.check} Marquer comme vu`}</button>${r.watched_at && S.rwOK ? `<button class="sec" data-act="rewatched">${ic.check} Revu aujourd’hui</button>` : ''}<button class="sec ${r.fav ? 'on' : ''}" data-act="fav" aria-pressed="${r.fav}">${ic.heart} Favori</button>`}
     ${x?.trailer ? `<button class="sec" data-act="trailer">${ic.film} ${S.ui.trailer ? 'Fermer la bande-annonce' : 'Bande-annonce' + (x.trailer.fr ? '' : ' (VO)')}</button>` : ''}
     ${inList ? `<button class="ghost danger" data-act="del">${S.ui.confirmDel ? 'Confirmer le retrait' : 'Retirer'}</button>` : ''}</div>
-   ${inList && tv ? `<p><b>${esc(STL[st])}</b> · ${seenCount(r)}/${airedTotal(d)} épisodes vus${st === 'watching' || (st === 'plan' && airedTotal(d)) ? ` · encore ${dur(remaining(r))} pour être à jour` : ''}${d.next?.date ? ` · prochain épisode le ${fmt(d.next.date, { day: 'numeric', month: 'long' })}` : ''}</p>` : ''}
-   ${inList && !tv && r.watched_at ? `<p>Vu le ${fmt(r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })}</p>` : ''}
+   ${rw ? `<p><b>Revisionnage</b> · ${rwSeen(r)}/${airedTotal(d)} épisodes revus${r.views ? ` · ${r.views + 2}e fois` : ''}</p>` : ''}
+   ${inList && tv ? `<p><b>${esc(STL[st])}</b>${fois((r.views || 0) + 1)} · ${seenCount(r)}/${airedTotal(d)} épisodes vus${st === 'watching' || (st === 'plan' && airedTotal(d)) ? ` · encore ${dur(remaining(r))} pour être à jour` : ''}${d.next?.date ? ` · prochain épisode le ${fmt(d.next.date, { day: 'numeric', month: 'long' })}` : ''}</p>` : ''}
+   ${inList && !tv && r.watched_at ? `<p>Vu le ${fmt(r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })}${r.views ? ` · vu ${r.views + 1} fois (dernière fois le ${fmt(r.last_at || r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })})` : ''}</p>` : ''}
    ${!tv && d.release && daysFrom(d.release) > 0 ? `<p>Sortie le ${fmt(d.release, { day: 'numeric', month: 'long', year: 'numeric' })}</p>` : ''}
    ${d.overview ? `<p>${esc(d.overview)}</p>` : ''}
    ${onIptv(r) ? `<p class="iptvline"><span class="iptv">IPTV</span> Disponible dans ton lecteur IPTV</p>` : ''}
@@ -805,7 +821,9 @@ document.addEventListener('click', async e => {
     case 'back': goBack(); break;
     case 'close': closeSheet(); break;
     case 'next': case 'nextd': {
-      const id = a === 'next' ? +b.dataset.id : o.id, r = S.shows.get(kShow('tv', id)), n = r && nextUp(r); if (!n) return;
+      const id = a === 'next' ? +b.dataset.id : o.id, r = S.shows.get(kShow('tv', id));
+      if (r?.rewatch) { rwMark(r); break; }
+      const n = r && nextUp(r); if (!n) return;
       await markEps(id, [[n.s, n.e]], true);
       toast(`${r.data.title} ${SE(n.s, n.e)} vu`, () => markEps(id, [[n.s, n.e]], false));
       break;
@@ -822,6 +840,9 @@ document.addEventListener('click', async e => {
     case 'eprate': { const f = b.closest('form.epform'), k = f.dataset.k, m = { ...(S.epMeta.get(k) || {}) }; m.r = m.r === +b.dataset.n ? 0 : +b.dataset.n; m.n = f.querySelector('textarea').value; S.epMeta.set(k, m); f.querySelectorAll('[data-act=eprate]').forEach(x => x.classList.toggle('on', +x.dataset.n <= m.r)); break; }
     case 'trailer': S.ui.trailer = !S.ui.trailer; renderSheet(); if (S.ui.trailer) $('#sheet').scrollTop = 0; break;
     case 'movie': cur.watched_at = cur.watched_at ? null : new Date().toISOString(); if (cur.watched_at) cur.last_at = cur.watched_at; saveShowSoon(cur, 0); render(); break;
+    case 'rewatch': cur.rewatch = { since: new Date().toISOString(), eps: [] }; saveShowSoon(cur, 0); render(); toast(`Revisionnage de ${cur.data.title} : on repart de ${SE(1, 1)}`); break;
+    case 'rwstop': { const old = cur.rewatch; cur.rewatch = null; saveShowSoon(cur, 0); render(); toast('Revisionnage arrêté', () => { cur.rewatch = old; saveShowSoon(cur, 0); render(); }); break; }
+    case 'rewatched': { const before = cur.last_at; cur.views = (cur.views || 0) + 1; cur.last_at = new Date().toISOString(); saveShowSoon(cur, 0); render(); toast(`${cur.data.title} : vu ${cur.views + 1} fois`, () => { cur.views = Math.max(0, cur.views - 1); cur.last_at = before; saveShowSoon(cur, 0); render(); }); break; }
     case 'fav': cur.fav = !cur.fav; saveShowSoon(cur, 0); render(); break;
     case 'drop': cur.dropped = !cur.dropped; saveShowSoon(cur, 0); render(); break;
     case 'rate': { const n = +b.dataset.n; cur.rating = cur.rating === n ? 0 : n; saveShowSoon(cur, 0); render(); break; }

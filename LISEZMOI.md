@@ -58,6 +58,13 @@ Le lecteur lit aussi ta liste toutes les 30 minutes (fonction `gen_iptv_state`) 
 - les films et épisodes cochés dans Générique apparaissent vus dans le lecteur (les épisodes quand tu ouvres la fiche de la série) ;
 - l'accueil du lecteur affiche la rangée **À voir dans Générique** (tes séries en cours trouvées dans le catalogue).
 
+### Revoir (v4, `gen-v4.sql`)
+À exécuter une fois dans **SQL Editor** (après `gen-v3.sql`), **avant** de remettre l'app en ligne.
+- Film vu : bouton **Revu aujourd’hui** ; la fiche affiche « vu 3 fois ».
+- Série terminée ou à jour : bouton **Revoir**. Le rond vert de l'accueil et « Revu S01E04 » avancent dans le revisionnage sans toucher au suivi de la première fois ; le dernier épisode revu compte une fois de plus. Filtre **Revisionnage** dans Ma liste.
+- Depuis le lecteur IPTV : un film déjà vu (il y a plus de 3 h) fini de nouveau compte une fois de plus ; pendant un revisionnage commencé dans Générique, les épisodes finis dans le lecteur comptent comme revus.
+- Tant que `gen-v4.sql` n'a pas été exécuté, ces boutons restent cachés.
+
 ## Notifications « nouvel épisode »
 Profil › Notifications › **Activer sur cet appareil** (sur iPhone/iPad : seulement depuis l'app ajoutée à l'écran d'accueil). Supabase vérifie les sorties (épisodes, et pour les films « à voir » : sortie au cinéma ou en VOD le jour même, arrivée sur une de tes plateformes) à 8 h, 13 h, 18 h et 22 h (heure de Paris) via la fonction `gen-notify` et la tâche `pg_cron` « gen-notify » (`gen-cron.sql`). Les clés de notification sont dans le coffre-fort Supabase (Vault : `gen_vapid_public`, `gen_vapid_private`, `gen_cron_cle`).
 
