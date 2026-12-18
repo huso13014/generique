@@ -193,3 +193,22 @@ h3 select.field{width:auto}
 .uc .iptv{position:absolute;z-index:1;top:12px;right:12px}
 .iptvline{display:flex;align-items:center;gap:8px;margin:10px 0}
 .why{display:block;font-size:12px;opacity:.75;margin-top:2px}
+
+/* v5 : filtres, notes des épisodes, écrans du lecteur, confort */
+.filters{margin-top:-6px}.filters .field{flex:1 1 150px}
+.pace{display:block;color:var(--ok)}
+.chk2{display:flex;gap:10px;align-items:flex-start;margin-top:10px;font-size:15px}.chk2 input{width:20px;height:20px;margin-top:2px;flex:none;accent-color:var(--acc)}
+.epr .st.spoil img{filter:blur(14px) brightness(.6)}
+.rgrid{display:grid;gap:6px;overflow-x:auto;padding-bottom:6px}
+.rgr{display:flex;gap:4px;align-items:center}.rgr b{width:34px;flex:none;font-size:13px;color:var(--mut)}
+.rgr span{min-width:38px;height:32px;border-radius:6px;display:grid;place-items:center;font-size:12px;font-weight:700;color:#fff;position:relative;flex:none}
+.rgr span i{position:absolute;bottom:-3px;font-size:8px;font-style:normal;color:var(--gold)}
+.prev{background:var(--bg2);border-radius:10px;padding:10px 14px;margin:10px 0}.prev summary{cursor:pointer}.prev p{margin:8px 0 0;color:var(--mut)}
+.redate{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}.redate .field{flex:1 1 200px}
+.dev,.kid{padding:10px 0;border-top:1px solid var(--line)}.dev:first-child{border-top:0}.dev p{margin:4px 0}
+.resume{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr));gap:12px}
+.rs{display:grid;grid-template-columns:54px minmax(0,1fr);gap:12px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px}
+.rs .fb{border-radius:8px;aspect-ratio:2/3;background:linear-gradient(160deg,hsl(var(--h) 60% 45%),hsl(var(--h) 50% 20%))}
+.rs b{display:block}.rs .sec{margin-top:8px;min-height:38px}
+.rep{border-top:1px solid var(--line);padding:8px 0}.rep summary{cursor:pointer;font-size:14px}.rep pre{white-space:pre-wrap;font-size:12px;max-height:260px;overflow:auto;background:var(--bg2);padding:10px;border-radius:8px}
+.goal{margin-top:8px}.friend{margin:6px 0}.gold{color:var(--gold);font-style:normal}

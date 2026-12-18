@@ -1,5 +1,6 @@
 // Générique — suivi de séries et de films (TMDB + Supabase)
 import { CONFIG } from './config.js';
+import { aired, airedTotal, parseCSV, pickCol, toISO, paceEnd, importKind, starsFrom, traktItems, sharedTarget, matchFilters, ratingColor } from './lib.js';
 
 /* ================================================================ outils */
 const $ = (s, r = document) => r.querySelector(s);
@@ -36,11 +37,16 @@ const S = {
   epMeta: new Map(),      // 'id:s:e' -> {r, n} (note et commentaire d'épisode)
   shared: [],             // listes partagées
   settings: { tmdb_key: '', sync_token: '', providers: [] },
-  ui: { seg: 'tv', filt: 'all', sort: 'recent', q: '', dq: '', open: null, back: [], openSeasons: new Set(), hist: 60, year: new Date().getFullYear(), epEdit: null },
+  ui: { seg: 'tv', filt: 'all', sort: 'recent', q: '', dq: '', open: null, back: [], openSeasons: new Set(), hist: 60, year: new Date().getFullYear(), epEdit: null, f: {}, grid: null, redate: null, inv: null, tvpick: null },
   seasonCache: new Map(), // 'id:n' -> épisodes TMDB
   extras: new Map(),      // 'tv:123' -> {cast, trailer, prov}
   avail: new Set(),       // 'tv:123' : titres trouvés dans le catalogue du lecteur IPTV
+  devices: [],            // appareils du lecteur IPTV (gen-v5.sql)
+  duo: new Map(), friends: new Map(), reports: null,
+  v5: false, tmdbShared: false,
 };
+const noSpoil = () => localStorage.getItem('generique-sans-spoiler') === '1';
+const ago = iso => { const m = Math.round((Date.now() - new Date(iso)) / 60e3); return m < 60 ? `il y a ${m} min` : m < 1440 ? `il y a ${Math.round(m / 60)} h` : `le ${new Date(iso).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}`; };
 const onIptv = r => S.avail.has(kShow(r.type, r.tmdb_id));
 const kShow = (type, id) => type + ':' + id;
 const kEp = (id, s, e) => `${id}:${s}:${e}`;
@@ -51,11 +57,6 @@ const cloud = () => S.mode === 'cloud';
 
 /* ================================================================ modèle */
 const ended = d => ['Ended', 'Canceled'].includes(d.status);
-function aired(d) { // [[saison, épisodes déjà diffusés]]
-  const L = d.last_air;
-  return (d.seasons || []).filter(x => x.n > 0).map(x => [x.n, !L ? 0 : x.n < L.s ? x.count : x.n === L.s ? Math.min(x.count, L.e) : 0]);
-}
-const airedTotal = d => aired(d).reduce((a, [, c]) => a + c, 0);
 function seenCount(r) { const m = S.eps.get(r.tmdb_id); if (!m) return 0; let n = 0; for (const [s, c] of aired(r.data)) for (let e = 1; e <= c; e++) if (m.has(s + ':' + e)) n++; return n; }
 // « Revoir » : r.rewatch = {since, eps: ["s:e", …]} pendant un revisionnage ; r.views = visionnages en plus du premier
 function rwNext(r) { const k = new Set(r.rewatch?.eps || []); for (const [s, c] of aired(r.data)) for (let e = 1; e <= c; e++) if (!k.has(s + ':' + e)) return { s, e }; return null; }
@@ -80,16 +81,20 @@ const rows = () => [...S.shows.values()];
 
 /* ================================================================ TMDB */
 const tmCache = new Map();
+const hasTmdb = () => !!(S.settings.tmdb_key || '').trim() || (S.tmdbShared && cloud());
 function tm(path, params = {}) {
   const key = (S.settings.tmdb_key || '').trim();
-  if (!key) return Promise.reject(new Error('nokey'));
-  const u = new URL('https://api.themoviedb.org/3' + path);
+  if (!key && !(S.tmdbShared && cloud())) return Promise.reject(new Error('nokey'));
+  // sans clé : la clé partagée par un proche, via la fonction gen-tmdb
+  const u = new URL(key ? 'https://api.themoviedb.org/3' + path : CONFIG.supabaseUrl + '/functions/v1/gen-tmdb');
+  if (!key) u.searchParams.set('p', path);
   u.searchParams.set('language', 'fr-FR');
   for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
   const h = {};
-  if (key.startsWith('eyJ')) h.Authorization = 'Bearer ' + key; else u.searchParams.set('api_key', key);
+  if (key.startsWith('eyJ')) h.Authorization = 'Bearer ' + key; else if (key) u.searchParams.set('api_key', key);
   const id = u.toString();
-  if (!tmCache.has(id)) tmCache.set(id, fetch(u, { headers: h }).then(r => { if (!r.ok) throw new Error('tmdb ' + r.status); return r.json(); }).catch(e => { tmCache.delete(id); throw e; }));
+  const hdr = key ? Promise.resolve(h) : Cloud.sb.auth.getSession().then(({ data }) => ({ Authorization: 'Bearer ' + data.session?.access_token, apikey: CONFIG.supabaseAnonKey }));
+  if (!tmCache.has(id)) tmCache.set(id, hdr.then(hh => fetch(u, { headers: hh })).then(r => { if (!r.ok) throw new Error('tmdb ' + r.status); return r.json(); }).catch(e => { tmCache.delete(id); throw e; }));
   return tmCache.get(id);
 }
 const provFR = w => {
@@ -136,16 +141,17 @@ const Local = {
   key: 'generique2',
   async load() { let d = {}; try { d = JSON.parse(localStorage.getItem(this.key) || '{}'); } catch { } return { shows: d.shows || [], eps: d.eps || [], settings: d.settings || {}, shared: [], avail: d.avail || [] }; },
   dump() { try { localStorage.setItem(this.key, JSON.stringify({ shows: rows().map(rowOut), eps: allEps(), settings: S.settings })); } catch { toast('Stockage de l’appareil plein'); } },
-  async saveShow() { this.dump(); }, async deleteShow() { this.dump(); }, async addEps() { this.dump(); }, async delEps() { this.dump(); }, async saveSettings() { this.dump(); }, async saveEpMeta() { this.dump(); },
+  async saveShow() { this.dump(); }, async setEpDate() { this.dump(); }, async deleteShow() { this.dump(); }, async addEps() { this.dump(); }, async delEps() { this.dump(); }, async saveSettings() { this.dump(); }, async saveEpMeta() { this.dump(); },
 };
 const Cloud = {
   sb: null,
   async all(t, q = x => x) { const out = []; for (let i = 0; ; i += 1000) { const { data, error } = await q(this.sb.from(t).select('*')).range(i, i + 999); if (error) throw error; out.push(...data); if (data.length < 1000) break; } return out; },
   async load() {
-    const [shows, eps, st, shared, avail] = await Promise.all([this.all('gen_shows'), this.all('gen_episodes', q => q.eq('user_id', S.user.id)), this.sb.from('gen_settings').select('*').maybeSingle(), this.loadShared().catch(() => []), this.all('gen_iptv_avail').catch(() => [])]);
+    const [shows, eps, st, shared, avail, tmdbShared, devices] = await Promise.all([this.all('gen_shows'), this.all('gen_episodes', q => q.eq('user_id', S.user.id)), this.sb.from('gen_settings').select('*').maybeSingle(), this.loadShared().catch(() => []), this.all('gen_iptv_avail').catch(() => []),
+      this.sb.rpc('gen_tmdb_shared').then(x => !!x.data, () => false), this.sb.from('gen_devices').select('*').order('last_seen', { ascending: false }).then(x => x.data || [], () => [])]);
     let settings = st.data;
     if (!settings) { const r = await this.sb.from('gen_settings').insert({ user_id: S.user.id }).select().single(); if (r.error) throw r.error; settings = r.data; }
-    return { shows, eps, settings, shared, avail: avail.map(a => kShow(a.type, a.tmdb_id)) };
+    return { shows, eps, settings, shared, avail: avail.map(a => kShow(a.type, a.tmdb_id)), tmdbShared, devices };
   },
   async loadShared() {
     const [l, m, i] = await Promise.all([this.sb.from('gen_lists').select('*').order('created_at'), this.sb.from('gen_list_members').select('*'), this.all('gen_list_items')]);
@@ -164,7 +170,28 @@ const Cloud = {
   },
   async saveEpMeta(id, s, e, m) { const { error } = await this.sb.from('gen_episodes').update({ rating: m.r || 0, note: m.n || '' }).match({ user_id: S.user.id, tmdb_id: id, season: s, episode: e }); if (error) throw error; },
   async saveSettings(patch) { const { error } = await this.sb.from('gen_settings').update(patch).eq('user_id', S.user.id); if (error) throw error; },
+  async setEpDate(id, s, e, w) { const { error } = await this.sb.from('gen_episodes').update({ watched_at: w }).match({ user_id: S.user.id, tmdb_id: id, season: s, episode: e }); if (error) throw error; },
 };
+/* hors connexion : les changements attendent le retour du réseau (dans l'ordre) */
+const Q = {
+  key: () => 'generique-attente-' + (S.user?.id || ''),
+  list() { try { return JSON.parse(localStorage.getItem(this.key()) || '[]'); } catch { return []; } },
+  save(l) { try { localStorage.setItem(this.key(), JSON.stringify(l)); } catch { } },
+  offline: e => !navigator.onLine || /Failed to fetch|NetworkError|Load failed|network/i.test(String(e?.message || e)),
+  push(op, args) { const l = this.list(); l.push({ op, args }); this.save(l); toast(`Hors connexion : ${plural(l.length, 'changement')} en attente, envoyé${l.length > 1 ? 's' : ''} au retour du réseau`); },
+  async run(op, args) {
+    if (this.list().length) { this.push(op, args); return; }
+    try { return await Cloud[op](...args); } catch (e) { if (!this.offline(e)) throw e; this.push(op, args); }
+  },
+  async flush() {
+    const l = this.list(); let n = 0;
+    while (l.length) { const x = l[0]; try { await Cloud[x.op](...x.args); } catch (e) { if (this.offline(e)) break; console.error(e); } l.shift(); this.save(l); n++; }
+    if (n && !l.length) toast(`${plural(n, 'changement')} hors connexion envoyé${n > 1 ? 's' : ''}`);
+    return n;
+  },
+};
+const CloudQ = Object.fromEntries(['saveShow', 'deleteShow', 'addEps', 'delEps', 'saveEpMeta', 'saveSettings', 'setEpDate'].map(k => [k, (...a) => Q.run(k, a)]));
+CloudQ.load = (...a) => Cloud.load(...a);
 let B = Local;
 const fail = e => { console.error(e); toast(navigator.onLine ? 'Enregistrement impossible : réessaie dans un instant' : 'Hors connexion : changement non enregistré'); };
 const timers = new Map();
@@ -174,7 +201,7 @@ function saveShowSoon(r, ms = 700) {
   if (B === Local) Local.dump();
 }
 
-function ingest({ shows, eps, settings, shared, avail }) {
+function ingest({ shows, eps, settings, shared, avail, tmdbShared, devices }) {
   S.avail = new Set(avail || []);
   S.iptvSeen = settings.iptv_seen_at || null;
   S.rwOK = !cloud() || shows.some(x => 'views' in x); // colonnes de gen-v4.sql présentes
@@ -184,7 +211,11 @@ function ingest({ shows, eps, settings, shared, avail }) {
     epMap(+x.tmdb_id).set(x.season + ':' + x.episode, x.watched_at || new Date().toISOString());
     if (x.rating || x.note) S.epMeta.set(kEp(+x.tmdb_id, x.season, x.episode), { r: x.rating || 0, n: x.note || '' });
   }
-  S.settings = { tmdb_key: settings.tmdb_key || '', sync_token: settings.sync_token || '', providers: settings.providers || [] };
+  S.settings = { tmdb_key: settings.tmdb_key || '', sync_token: settings.sync_token || '', providers: settings.providers || [],
+    goals: settings.goals || {}, ical_token: settings.ical_token || '', share_ratings: settings.share_ratings !== false, digest: settings.digest !== false,
+    status_alerts: settings.status_alerts !== false, iptv_stats: settings.iptv_stats || {}, display_name: settings.display_name || '' };
+  S.v5 = cloud() && 'digest' in settings; // colonnes de gen-v5.sql présentes
+  S.tmdbShared = !!tmdbShared; S.devices = devices || [];
   S.shared = shared || [];
 }
 let lastLoad = 0;
@@ -193,7 +224,7 @@ async function reload() { ingest(await B.load()); lastLoad = Date.now(); render(
 /* fiches TMDB périmées (nouvelle saison, prochain épisode, plateformes) : mises à jour en arrière-plan */
 let refreshing = false;
 async function refreshStale() {
-  if (refreshing || !S.settings.tmdb_key) return; refreshing = true;
+  if (refreshing || !hasTmdb()) return; refreshing = true;
   const todo = rows().filter(r => !r.data.fetched || !r.data.title || !r.data.prov || Date.now() - r.data.fetched > (r.type === 'tv' && !ended(r.data) ? 12 : 24 * 14) * 36e5);
   let i = 0, dirty = false, tick = null;
   const work = async () => {
@@ -294,6 +325,100 @@ const Push = {
   async test() { const { data, error } = await Cloud.sb.functions.invoke('gen-notify', { body: { test: true } }); toast(error ? 'Envoi impossible pour le moment' : data?.sent ? 'Notification envoyée' : 'Aucun appareil abonné'); },
 };
 
+/* ================================================================ lecteur IPTV : écrans, commandes (gen-v5.sql) */
+const online = dv => Date.now() - new Date(dv.last_seen) < 90e3;
+const devName = dv => dv.name || (dv.os === 'android' ? 'Appareil Android' : 'PC');
+const Dev = {
+  async refresh() { if (!cloud()) return; const { data } = await Cloud.sb.from('gen_devices').select('*').order('last_seen', { ascending: false }); S.devices = data || []; },
+  async send(device, kind, args) {
+    const { data, error } = await Cloud.sb.from('gen_commands').insert({ user_id: S.user.id, device_id: device, kind, args }).select('id').single();
+    if (error) { toast(/relation|does not exist|schema/i.test(error.message) ? 'Générique doit être mis à jour (gen-v5.sql)' : 'Envoi impossible'); return null; }
+    toast('Envoyé : réponse dans quelques secondes…');
+    for (let i = 0; i < 20; i++) { // l'appareil passe toutes les 20 s environ
+      await new Promise(ok => setTimeout(ok, 3000));
+      const { data: c } = await Cloud.sb.from('gen_commands').select('done_at,result').eq('id', data.id).maybeSingle();
+      if (c?.done_at) { toast(c.result || 'Fait'); return c.result; }
+    }
+    toast('Pas de réponse : l’appareil est-il allumé, l’appli ouverte ?'); return null;
+  },
+};
+function playOn(device, r) {
+  const n = r.type === 'tv' ? (r.rewatch ? rwNext(r) : nextUp(r)) : null;
+  Dev.send(device, 'play', { type: r.type, tmdb_id: r.tmdb_id, title: r.data.title, original: r.data.original || '', year: r.data.year || '', season: n?.s || 0, episode: n?.e || 0 });
+}
+function resumeShelf() { // reprise des écrans du lecteur
+  const seen = new Set(), items = [];
+  for (const dv of S.devices) for (const x of dv.state?.resume || []) { const k = x.key || x.title; if (seen.has(k)) continue; seen.add(k); items.push({ ...x, dev: dv }); }
+  if (!items.length) return '';
+  return `<h3>En cours sur tes écrans <small>reprise du lecteur IPTV</small></h3><div class="resume">${items.slice(0, 12).map(x => `<div class="rs"><div class="fb" style="--h:${hue(x.title)}"></div><div><b>${esc(x.title)}</b><span class="mut">${esc(x.sub || '')}${x.sub ? ' · ' : ''}${esc(devName(x.dev))}</span><div class="bar"><i style="width:${Math.round(100 * (x.pct || 0))}%"></i></div>${online(x.dev) ? `<button class="sec" data-act="tvresume" data-d="${esc(x.dev.device_id)}" data-k="${esc(x.key || '')}" data-t="${esc(x.title)}">Reprendre sur ${esc(devName(x.dev))}</button>` : ''}</div></div>`).join('')}</div>`;
+}
+function screensHtml() {
+  const devs = S.devices, on = devs.filter(online);
+  const kids = new Map(); for (const dv of devs) for (const k of dv.state?.kids || []) if (!kids.has(k.id)) kids.set(k.id, { ...k, dev: dv });
+  return `${devs.length ? devs.map(dv => { const p = dv.state?.playing; return `<div class="dev"><b>${esc(devName(dv))}</b> <span class="mut">${online(dv) ? '● en ligne' : 'vu ' + ago(dv.last_seen)}${dv.version ? ' · ' + esc(dv.version) : ''}</span>${p ? `<p>▶ ${esc(p.title)}${p.dur ? ` · ${Math.round(100 * (p.pos || 0) / p.dur)} %` : ''}</p>` : ''}${p && online(dv) ? `<button class="ghost" data-act="tvstop" data-d="${esc(dv.device_id)}">Arrêter la lecture</button>` : ''}<button class="ghost" data-act="devforget" data-d="${esc(dv.device_id)}">Oublier</button></div>`; }).join('') : '<p class="mut">Aucun appareil : relie le lecteur IPTV (Réglages › Générique), il apparaîtra ici.</p>'}
+   ${on.length ? `<h4 style="margin-top:16px">Enregistrer un programme</h4><p class="mut">Le lecteur cherche le titre dans son guide TV et programme le prochain passage, même si tu n’es pas à la maison.</p><form class="row2" id="frec"><input class="field" id="recq" placeholder="Ex. : Koh-Lanta, PSG…" maxlength="60" required><select class="field" id="recd">${on.map(dv => `<option value="${esc(dv.device_id)}">${esc(devName(dv))}</option>`).join('')}</select><button class="pri">Programmer</button></form>` : ''}
+   ${kids.size ? `<h4 style="margin-top:16px">Temps d’écran des enfants</h4>${[...kids.values()].map(k => `<div class="kid"><b>${esc(k.name)}</b> <span class="mut">${k.limit ? `${k.used || 0} min sur ${k.limit}` : `${k.used || 0} min aujourd’hui`}${k.blocked ? ' · bloqué' : ''}</span><div class="acts" style="margin:6px 0 0"><button class="sec" data-act="kids" data-k="${esc(k.id)}" data-m="15" data-d="${esc(k.dev.device_id)}">+15 min</button><button class="sec" data-act="kids" data-k="${esc(k.id)}" data-m="30" data-d="${esc(k.dev.device_id)}">+30 min</button><button class="ghost danger" data-act="kidstop" data-k="${esc(k.id)}" data-d="${esc(k.dev.device_id)}">Bloquer jusqu’à demain</button></div></div>`).join('')}` : ''}`;
+}
+async function screens() {
+  const box = $('#screens'); if (!box) return;
+  await Dev.refresh().catch(() => { });
+  if (!$('#screens')) return;
+  $('#screens').innerHTML = screensHtml();
+  const f = $('#frec'); if (f) f.onsubmit = e => { e.preventDefault(); const q = $('#recq').value.trim(); if (q) Dev.send($('#recd').value, 'record', { q }); };
+}
+async function reportsPanel() {
+  const box = $('#reps'); if (!box) return;
+  if (!S.reports) { const { data, error } = await Cloud.sb.from('gen_reports').select('*').order('id', { ascending: false }).limit(20); S.reports = error ? [] : data || []; }
+  if (!$('#reps')) return;
+  $('#reps').innerHTML = S.reports.length ? S.reports.map(x => `<details class="rep"><summary>${esc(new Date(x.created_at).toLocaleString('fr-FR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))} · ${esc(x.device)} · ${esc(x.version)}${x.auto ? ' · envoyé tout seul' : ''}</summary><pre>${esc(x.text)}</pre><div class="acts"><button class="sec" data-act="copy" data-v="${esc(x.text)}">Copier</button><button class="ghost danger" data-act="repdel" data-id="${x.id}">Effacer</button></div></details>`).join('') : '<p class="mut">Aucun rapport : tout va bien.</p>';
+}
+
+/* ================================================================ fiche : à ce rythme, précédemment, notes, à deux, proches */
+function paceText(r) { const m = S.eps.get(r.tmdb_id); const end = m && paceEnd([...m.values()], airedTotal(r.data) - seenCount(r)); return end ? `à ce rythme, à jour le ${end.toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })}` : ''; }
+function prevBox(r) {
+  const n = nextUp(r); if (!n || !seenCount(r)) return '';
+  let p = null;
+  outer: for (const [s, c] of aired(r.data)) for (let e = 1; e <= c; e++) { if (s === n.s && e === n.e) break outer; if (isSeen(r.tmdb_id, s, e)) p = { s, e }; }
+  if (!p) return '';
+  const eps = S.seasonCache.get(r.tmdb_id + ':' + p.s);
+  if (!Array.isArray(eps)) { if (!eps && hasTmdb()) loadSeason(r.tmdb_id, p.s); return ''; }
+  const ep = eps.find(x => x.episode_number === p.e); if (!ep?.overview) return '';
+  return `<details class="prev"><summary><b>Précédemment</b> · ${SE(p.s, p.e)}${ep.name ? ' · ' + esc(ep.name) : ''}</summary><p>${esc(ep.overview)}</p></details>`;
+}
+function ratingsGrid(r) {
+  const ss = (r.data.seasons || []).filter(s => s.count);
+  return `<div class="rgrid">${ss.map(se => { const eps = S.seasonCache.get(r.tmdb_id + ':' + se.n); return `<div class="rgr"><b>S${se.n}</b>${Array.isArray(eps) ? eps.map(ep => { const v = ep.vote_average || 0, mine = S.epMeta.get(kEp(r.tmdb_id, se.n, ep.episode_number))?.r, hide = noSpoil() && !isSeen(r.tmdb_id, se.n, ep.episode_number); return `<span title="${esc(SE(se.n, ep.episode_number))}${ep.name && !hide ? ' · ' + esc(ep.name) : ''}" style="background:${ratingColor(v)}">${v ? v.toFixed(1) : '–'}${mine ? `<i>${'★'.repeat(mine)}</i>` : ''}</span>`; }).join('') : eps === 'err' ? '<span class="mut">indisponible</span>' : '<span class="spin"></span>'}</div>`; }).join('')}</div><p class="mut">Notes moyennes TMDB de chaque épisode (rouge : décevant, vert : excellent)${S.epMeta.size ? ' ; tes étoiles en petit' : ''}.</p>`;
+}
+const localInput = iso => { const d = iso ? new Date(iso) : new Date(); return `${localDay(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const redateForm = iso => `<form class="redate"><input class="field" type="datetime-local" value="${localInput(iso)}" required aria-label="Date du visionnage"><button class="pri">OK</button><button type="button" class="ghost" data-act="redatecancel">Annuler</button></form>`;
+async function saveRedate(o, v) {
+  const w = new Date(v); if (isNaN(w)) return; const iso = w.toISOString(), k = S.ui.redate; S.ui.redate = null;
+  if (k === 'movie') { const r = S.shows.get(kShow(o.type, o.id)); r.watched_at = iso; if (!r.last_at || r.last_at < iso) r.last_at = iso; saveShowSoon(r, 0); render(); toast('Date changée'); return; }
+  const [id, s, e] = k.split(':').map(Number); epMap(id).set(s + ':' + e, iso); render();
+  try { await B.setEpDate(id, s, e, iso); toast('Date changée'); } catch (err) { fail(err); }
+}
+async function loadDuo(id) { S.duo.set(id, []); const { data } = await Cloud.sb.from('gen_duo').select('*').eq('tmdb_id', id); S.duo.set(id, data || []); if (S.ui.open?.id === id) renderSheet(); }
+function duoBox(id) {
+  const L = S.duo.get(id); if (!L) { loadDuo(id); return ''; }
+  const me = S.user.id, mine = L.filter(x => x.user_id === me), theirs = L.filter(x => x.partner === me && x.user_id !== me);
+  const both = x => theirs.some(y => y.user_id === x.partner), asks = theirs.filter(y => !mine.some(x => x.partner === y.user_id));
+  return `<h3 style="margin-top:20px">Regarder à deux</h3><p class="mut">Quand vous l’avez choisie tous les deux, un épisode coché par l’un est coché pour l’autre.</p>
+   ${mine.map(x => `<div class="kv"><span>${esc(x.partner_email)} · ${both(x) ? 'ensemble ✓' : 'en attente de sa réponse'}</span><button class="ghost" data-act="duostop" data-m="${esc(x.partner_email)}">Arrêter</button></div>`).join('')}
+   ${asks.map(y => `<div class="kv"><span>${esc(y.owner_email || 'Un proche')} te propose de la regarder ensemble</span><button class="sec" data-act="duook" data-m="${esc(y.owner_email || '')}">Accepter</button></div>`).join('')}
+   <form class="row2" id="fduo" style="margin-top:10px"><input class="field" id="duom" type="email" placeholder="Email de la personne" required><button class="sec">Proposer</button></form>`;
+}
+async function setDuo(id, email, on) {
+  const { data, error } = await Cloud.sb.rpc('gen_duo_set', { p_tmdb_id: id, p_email: email, p_on: on });
+  if (error) { toast(/Aucun compte/.test(error.message) ? 'Aucun compte avec cet email : invite la personne d’abord (Profil)' : error.message); return; }
+  toast(on ? (data === 'ensemble' ? 'Vous regardez cette série ensemble' : 'Proposition envoyée : la personne doit accepter de son côté') : 'Duo arrêté');
+  S.duo.delete(id); renderSheet();
+}
+function friendsBox(type, id) {
+  const k = kShow(type, id), L = S.friends.get(k);
+  if (!L) { S.friends.set(k, []); Cloud.sb.rpc('gen_friends_ratings', { p_type: type, p_tmdb_id: id }).then(({ data }) => { S.friends.set(k, data || []); if (S.ui.open?.id === id && (data || []).length) renderSheet(); }); return ''; }
+  return L.length ? `<h3 style="margin-top:20px">Tes proches</h3>${L.map(f => `<p class="friend"><b>${esc(f.name)}</b> ${f.rating ? '<i class="gold">' + '★'.repeat(f.rating) + '</i>' : ''}${f.watched ? ' · vu' : ''}${f.note ? `<br><span class="mut">« ${esc(f.note.slice(0, 280))} »</span>` : ''}</p>`).join('')}` : '';
+}
+
 /* ================================================================ rendu : briques */
 function poster(r, { size = 'w342', badges = true } = {}) {
   const d = r.data || {}, st = S.shows.has(kShow(r.type, r.tmdb_id)) ? status(r) : '';
@@ -333,10 +458,11 @@ function vWatch(out) {
   const notStarted = tv.filter(r => status(r) === 'plan' && !r.dropped && airedTotal(r.data) > 0).sort((a, b) => b.added_at > a.added_at ? 1 : -1);
   const movies = L.filter(r => r.type === 'movie' && !r.watched_at).sort((a, b) => b.added_at > a.added_at ? 1 : -1);
   out.innerHTML = `<h2 class="v">À voir</h2><p class="sub">${up.length ? `${plural(up.length, 'série')} en cours. Touche le rond vert quand tu as fini un épisode.` : 'Aucune série en cours.'}</p>
-  ${!L.length ? (S.settings.tmdb_key ? empty('Ta liste est vide. Cherche une série ou un film pour commencer.') : needKey()) : ''}
+  ${cloud() ? resumeShelf() : ''}
+  ${!L.length ? (hasTmdb() ? empty('Ta liste est vide. Cherche une série ou un film pour commencer.') : needKey()) : ''}
   ${up.length ? `<div class="up">${up.map(r => {
     const rw = !!r.rewatch, n = rw ? rwNext(r) : nextUp(r), d = r.data, left = airedTotal(d) - (rw ? rwSeen(r) : seenCount(r)), img = d.backdrop ? `<img loading="lazy" src="${IMG}w780${esc(d.backdrop)}" alt="">` : `<div class="fb" style="--h:${hue(d.title)}"></div>`;
-    return `<div class="uc">${img}${isNew(r) ? '<span class="flag">Nouvel épisode</span>' : ''}${onIptv(r) ? '<span class="iptv">IPTV</span>' : ''}<div class="in" data-act="open" data-type="tv" data-id="${r.tmdb_id}"><div class="t">${esc(d.title)}</div><div class="ep"><b>${SE(n.s, n.e)}</b></div><small>${rw ? 'Revisionnage · ' : ''}Reste ${plural(left, 'épisode')}${rw ? '' : ' · ' + dur(remaining(r))}</small><div class="bar"><i style="width:${rw ? Math.round(100 * rwSeen(r) / (airedTotal(d) || 1)) : pct(r)}%"></i></div></div><button class="seen" data-act="next" data-id="${r.tmdb_id}" aria-label="J’ai vu ${esc(d.title)} ${SE(n.s, n.e)}">${ic.check}</button></div>`;
+    return `<div class="uc">${img}${isNew(r) ? '<span class="flag">Nouvel épisode</span>' : ''}${onIptv(r) ? '<span class="iptv">IPTV</span>' : ''}<div class="in" data-act="open" data-type="tv" data-id="${r.tmdb_id}"><div class="t">${esc(d.title)}</div><div class="ep"><b>${SE(n.s, n.e)}</b></div><small>${rw ? 'Revisionnage · ' : ''}Reste ${plural(left, 'épisode')}${rw ? '' : ' · ' + dur(remaining(r))}</small>${!rw && paceText(r) ? `<small class="pace">${esc(paceText(r))}</small>` : ''}<div class="bar"><i style="width:${rw ? Math.round(100 * rwSeen(r) / (airedTotal(d) || 1)) : pct(r)}%"></i></div></div><button class="seen" data-act="next" data-id="${r.tmdb_id}" aria-label="J’ai vu ${esc(d.title)} ${SE(n.s, n.e)}">${ic.check}</button></div>`;
   }).join('')}</div>` : ''}
   ${soon.length ? `<h3>À finir ce week-end <small>moins de 5 h pour être à jour</small></h3><div class="shelf">${soon.map(r => card(r, `${dur(remaining(r))} restantes`)).join('')}</div>` : ''}
   ${notStarted.length ? `<h3>Pas encore commencées <small>${notStarted.length}</small></h3><div class="shelf">${notStarted.map(r => card(r)).join('')}</div>` : ''}
@@ -348,7 +474,7 @@ function vCal(out) {
   for (const r of rows()) {
     if (r.type === 'tv' && !r.dropped) {
       const d = r.data;
-      if (d.next?.date) evs.push({ date: d.next.date, r, label: `${SE(d.next.s, d.next.e)}${d.next.name ? ' · ' + d.next.name : ''}`, seen: false });
+      if (d.next?.date) evs.push({ date: d.next.date, r, label: `${SE(d.next.s, d.next.e)}${d.next.name && !noSpoil() ? ' · ' + d.next.name : ''}`, seen: false });
       if (d.last_air?.date && daysFrom(d.last_air.date) >= -7) evs.push({ date: d.last_air.date, r, label: `${SE(d.last_air.s, d.last_air.e)}${d.last_air.name ? ' · ' + d.last_air.name : ''}`, seen: isSeen(r.tmdb_id, d.last_air.s, d.last_air.e) });
     }
     if (r.type === 'movie' && r.data.release && daysFrom(r.data.release) >= -7) evs.push({ date: r.data.release, r, label: 'Sortie du film', seen: !!r.watched_at });
@@ -359,7 +485,8 @@ function vCal(out) {
   const block = list => group(list).map(([d, es]) => `<div class="day"><div class="d ${d === t ? 'today' : ''}">${parseDay(d).getDate()}<small>${d === t ? 'Aujourd’hui' : `${fmt(d, { weekday: 'short' })} ${fmt(d, { month: 'short' })}`}</small></div><div>${es.map(e => `<button class="ev" data-act="open" data-type="${e.r.type}" data-id="${e.r.tmdb_id}">${poster(e.r, { size: 'w154', badges: false })}<div><b>${esc(e.r.data.title)}</b><span>${esc(e.label)}${e.seen ? ' · vu' : ''}</span></div></button>`).join('')}</div></div>`).join('');
   out.innerHTML = `<h2 class="v">Calendrier</h2><p class="sub">Les prochains épisodes des séries de ta liste, et ce qui est sorti cette semaine. Mis à jour depuis TMDB toutes les 12 heures.</p>
   ${fut.length ? `<h3>À venir</h3>${block(fut)}` : '<p class="mut">Aucune date de diffusion annoncée pour tes séries.</p>'}
-  ${past.length ? `<h3>Sorti ces 7 derniers jours</h3>${block(past.reverse())}` : ''}`;
+  ${past.length ? `<h3>Sorti ces 7 derniers jours</h3>${block(past.reverse())}` : ''}
+  ${cloud() && S.v5 && S.settings.ical_token ? (() => { const u = `${CONFIG.supabaseUrl}/functions/v1/gen-ical?t=${S.settings.ical_token}`; return `<div class="panel" style="margin-top:28px"><h4>Dans mon agenda</h4><p class="mut">Ajoute cette adresse à Google Agenda (Autres agendas › À partir de l’URL), Outlook ou le calendrier du téléphone : les sorties de tes séries et de tes films y apparaissent toutes seules. Garde-la pour toi.</p><div class="kv"><code>${esc(u)}</code><button class="sec" data-act="copy" data-v="${esc(u)}">Copier</button></div><div class="acts"><a class="sec" href="${esc(u.replace(/^https:/, 'webcal:'))}" style="text-decoration:none">S’abonner</a><button class="ghost" data-act="icalreset">Changer l’adresse</button></div></div>`; })() : ''}`;
 }
 
 function vList(out, keep) {
@@ -371,7 +498,7 @@ function vList(out, keep) {
     <div id="ltools"></div><div id="lgrid"></div>`;
     if (U.seg !== 'shared') {
       $('#ltools').innerHTML = `<div class="chips" id="lchips"></div>
-      <div class="row2"><input class="field" id="lq" type="search" placeholder="Filtrer par titre" aria-label="Filtrer par titre" value="${esc(U.q)}"><select class="field" id="lsort" aria-label="Trier"><option value="recent">Récents</option><option value="az">A → Z</option><option value="rating">Ma note</option><option value="added">Date d’ajout</option><option value="left">Temps restant</option></select></div>`;
+      <div class="row2"><input class="field" id="lq" type="search" placeholder="Filtrer par titre" aria-label="Filtrer par titre" value="${esc(U.q)}"><select class="field" id="lsort" aria-label="Trier"><option value="recent">Récents</option><option value="az">A → Z</option><option value="rating">Ma note</option><option value="added">Date d’ajout</option><option value="left">Temps restant</option></select></div><div class="row2 filters" id="lfilt"></div>`;
       $('#lq').oninput = e => { U.q = e.target.value; render(); };
       $('#lsort').value = U.sort; $('#lsort').onchange = e => { U.sort = e.target.value; render(); };
     }
@@ -383,7 +510,15 @@ function vList(out, keep) {
     .concat([['fav', 'Favoris']], S.avail.size ? [['iptv', 'Sur mon IPTV']] : [], S.settings.providers.length ? [['mine', 'Sur mes abonnements']] : [], custom.map(c => ['l:' + c, c]));
   if (!opts.some(o => o[0] === U.filt)) U.filt = 'all';
   $('#lchips').innerHTML = opts.map(([k, l]) => `<button class="chip" data-act="filt" data-k="${esc(k)}" aria-pressed="${U.filt === k}">${esc(l)}</button>`).join('');
-  let arr = all.filter(r => U.filt === 'all' ? true : U.filt === 'fav' ? r.fav : U.filt === 'mine' ? onMyServices(r) : U.filt === 'iptv' ? onIptv(r) : U.filt.startsWith('l:') ? r.lists.includes(U.filt.slice(2)) : U.filt === 'rewatch' ? !!r.rewatch : status(r) === U.filt);
+  const fl = U.f, genres = [...new Set(all.flatMap(r => r.data.genres || []))].sort((a, b) => a.localeCompare(b, 'fr'));
+  const decades = [...new Set(all.map(r => Math.floor(parseInt(r.data.year, 10) / 10) * 10).filter(Boolean))].sort((a, b) => b - a);
+  const provs = new Map(); for (const r of all) for (const p of r.data.prov?.s || []) provs.set(p.id, p.n);
+  const sel = (k, label, o) => `<select class="field" data-f="${k}" aria-label="${label}"><option value="">${label}</option>${o.map(([v, l]) => `<option value="${esc(v)}" ${String(fl[k] || '') === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  const lf = $('#lfilt'); if (lf) lf.innerHTML = sel('genre', 'Genre', genres.map(g => [g, g])) + sel('decade', 'Années', decades.map(d => [d, d < 2000 ? 'Années ' + String(d).slice(2) : 'Années ' + d]))
+    + sel('len', 'Durée', tv ? [['court', 'Épisodes de moins de 30 min'], ['moyen', 'Épisodes de 30 à 50 min'], ['long', 'Épisodes de plus de 50 min']] : [['court', 'Moins de 1 h 35'], ['moyen', '1 h 35 à 2 h 10'], ['long', 'Plus de 2 h 10']])
+    + sel('prov', 'Plateforme', [...provs].sort((a, b) => a[1].localeCompare(b[1], 'fr'))) + sel('rating', 'Ma note', [[5, '★★★★★'], [4, '★★★★ et plus'], [3, '★★★ et plus']])
+    + (Object.values(fl).some(Boolean) ? '<button class="ghost" data-act="fclear">Effacer les filtres</button>' : '');
+  let arr = all.filter(r => matchFilters(r, fl)).filter(r => U.filt === 'all' ? true : U.filt === 'fav' ? r.fav : U.filt === 'mine' ? onMyServices(r) : U.filt === 'iptv' ? onIptv(r) : U.filt.startsWith('l:') ? r.lists.includes(U.filt.slice(2)) : U.filt === 'rewatch' ? !!r.rewatch : status(r) === U.filt);
   if (U.q) { const q = U.q.toLowerCase(); arr = arr.filter(r => r.data.title.toLowerCase().includes(q) || (r.data.original || '').toLowerCase().includes(q)); }
   const sorters = { recent: (a, b) => (b.last_at || b.added_at) > (a.last_at || a.added_at) ? 1 : -1, az: (a, b) => a.data.title.localeCompare(b.data.title, 'fr'), rating: (a, b) => b.rating - a.rating, added: (a, b) => b.added_at > a.added_at ? 1 : -1, left: (a, b) => remaining(a) - remaining(b) };
   arr.sort(sorters[U.sort] || sorters.recent);
@@ -398,7 +533,7 @@ function vShared() {
     return `<div class="panel"><h4>${esc(l.name)}</h4><p class="mut">${esc(people.join(' · '))}</p>
     ${l.items.length ? `<div class="grid" style="margin:12px 0">${l.items.map(i => card({ type: i.type, tmdb_id: i.tmdb_id, data: i.data, ...(S.shows.get(kShow(i.type, i.tmdb_id)) || {}) }, `Ajouté par ${(i.added_by_email || '').split('@')[0]}`)).join('')}</div>` : '<p class="mut">Vide pour l’instant : ajoute des titres depuis leur fiche.</p>'}
     <div class="acts">${mine ? `<form class="lists" data-invite="${esc(l.id)}"><input type="email" placeholder="Email à inviter" aria-label="Email à inviter" required><button class="sec">Inviter</button></form>` : ''}<button class="ghost danger" data-act="leave" data-l="${esc(l.id)}">${mine ? 'Supprimer la liste' : 'Quitter la liste'}</button></div>
-    ${mine ? '<p class="mut" style="margin:0">La personne doit avoir un compte. Les inscriptions étant fermées, crée-le d’abord dans Supabase › Authentication › Users › Add user.</p>' : ''}</div>`;
+    ${mine ? '<p class="mut" style="margin:0">La personne doit avoir un compte : sinon, invite-la d’abord (Profil › Inviter un proche).</p>' : ''}</div>`;
   }).join('') : '<p class="mut">Aucune liste partagée.</p>'}`;
   $('#fnl').onsubmit = e => { e.preventDefault(); const v = $('#nlname').value.trim(); if (v) Shared.create(v); };
   for (const f of document.querySelectorAll('form[data-invite]')) f.onsubmit = e => { e.preventDefault(); const v = f.querySelector('input').value.trim(); if (v) Shared.invite(f.dataset.invite, v); };
@@ -406,7 +541,7 @@ function vShared() {
 
 let dTimer, dSeq = 0;
 function vDisc(out, keep) {
-  if (!S.settings.tmdb_key) { out.innerHTML = `<h2 class="v">Découvrir</h2>${needKey()}`; return; }
+  if (!hasTmdb()) { out.innerHTML = `<h2 class="v">Découvrir</h2>${needKey()}`; return; }
   if (!keep || !$('#dres')) {
     out.innerHTML = `<h2 class="v">Découvrir</h2><p class="sub">Cherche une série ou un film, ou pioche dans les suggestions.</p>
     <input class="field" id="dq" type="search" placeholder="Ex. : The Bear, Dune, Lupin…" aria-label="Chercher un titre" autocomplete="off" value="${esc(S.ui.dq)}"><div id="dres"></div>`;
@@ -481,6 +616,34 @@ function history() {
   for (const r of rows()) if (r.type === 'movie' && r.watched_at) ev.push({ w: r.watched_at, r, label: 'Film' });
   return ev.sort((a, b) => a.w < b.w ? 1 : -1);
 }
+async function yearImage(y) { // bilan de l'année en image (à partager)
+  const ye = history().filter(x => new Date(x.w).getFullYear() === y);
+  const min = ye.reduce((a, x) => a + minutesOf(x), 0), eps = ye.filter(x => x.r.type === 'tv'), mv = ye.filter(x => x.r.type === 'movie');
+  const byShow = new Map(); for (const x of eps) byShow.set(x.r.data.title, (byShow.get(x.r.data.title) || 0) + 1);
+  const top = [...byShow].sort((a, b) => b[1] - a[1]).slice(0, 5), ip = S.settings.iptv_stats?.[y];
+  const c = document.createElement('canvas'); c.width = 1080; c.height = 1350; const g = c.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 1080, 1350); gr.addColorStop(0, '#3a1530'); gr.addColorStop(1, '#121016'); g.fillStyle = gr; g.fillRect(0, 0, 1080, 1350);
+  try { await document.fonts?.ready; } catch { }
+  g.fillStyle = '#fff'; g.font = '64px Anton, Impact, sans-serif'; g.fillText(`MON ANNÉE ${y}`, 80, 160);
+  g.fillStyle = '#ff4d5e'; g.font = '36px Anton, Impact, sans-serif'; g.fillText('GÉNÉRIQUE.', 80, 215);
+  const big = (v, l, yy) => { g.fillStyle = '#fff'; g.font = '120px Anton, Impact, sans-serif'; g.fillText(v, 80, yy); g.fillStyle = '#c9c0d6'; g.font = '500 36px Archivo, sans-serif'; g.fillText(l, 80, yy + 50); };
+  big(dur(min), 'devant l’écran', 390); big(String(eps.length), 'épisodes', 600); big(String(mv.length), 'films', 810);
+  if (ip?.hours) { g.fillStyle = '#f5b301'; g.font = '600 38px Archivo, sans-serif'; g.fillText(`+ ${Math.round(ip.hours)} h de télé sur le lecteur IPTV`, 80, 920); }
+  if (top.length) { g.fillStyle = '#fff'; g.font = '44px Anton, Impact, sans-serif'; g.fillText('MES SÉRIES DE L’ANNÉE', 80, 1010); }
+  g.font = '500 38px Archivo, sans-serif';
+  top.forEach(([t, n], i) => { g.fillStyle = '#eee8f4'; g.fillText(`${i + 1}. ${t.length > 32 ? t.slice(0, 31) + '…' : t}`, 80, 1075 + i * 52); g.fillStyle = '#a59eb0'; g.textAlign = 'right'; g.fillText(String(n), 1000, 1075 + i * 52); g.textAlign = 'left'; });
+  const blob = await new Promise(ok => c.toBlob(ok, 'image/png'));
+  const file = new File([blob], `generique-${y}.png`, { type: 'image/png' });
+  if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title: `Mon année ${y}` }); return; } catch { } }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function goalsPanel() {
+  const y = new Date().getFullYear(), g = S.settings.goals?.[y] || {}, ye = history().filter(x => new Date(x.w).getFullYear() === y);
+  const have = { films: ye.filter(x => x.r.type === 'movie').length, episodes: ye.filter(x => x.r.type === 'tv').length, series: rows().filter(r => r.type === 'tv' && ['done', 'uptodate'].includes(status(r)) && new Date(r.last_at || 0).getFullYear() === y).length };
+  const L = [['films', 'films'], ['episodes', 'épisodes'], ['series', 'séries finies']];
+  return `<div class="panel"><h4>Mes défis ${y}</h4>${L.some(([k]) => g[k]) ? L.filter(([k]) => g[k]).map(([k, l]) => `<div class="goal"><span>${have[k]} / ${g[k]} ${l}${have[k] >= g[k] ? ' · réussi ✓' : ''}</span><div class="bar"><i style="width:${Math.min(100, Math.round(100 * have[k] / g[k]))}%"></i></div></div>`).join('') : '<p class="mut">Fixe-toi un objectif pour l’année : un nombre de films, d’épisodes ou de séries à finir.</p>'}
+   <form class="row2" id="fgoal" style="margin:12px 0 0">${L.map(([k, l]) => `<input class="field" type="number" min="0" max="9999" name="${k}" placeholder="${l}" value="${g[k] || ''}" aria-label="Objectif : ${l}">`).join('')}<button class="sec">Enregistrer</button></form></div>`;
+}
 const minutesOf = x => x.r.type === 'tv' ? (x.r.data.runtime || 40) : (x.r.data.runtime || 110);
 function yearRecap(ev, y) {
   const ye = ev.filter(x => new Date(x.w).getFullYear() === y);
@@ -503,6 +666,7 @@ function yearRecap(ev, y) {
    <div class="rc"><b>${streak} j</b><span>plus longue série de jours d’affilée</span></div>
    <div class="rc"><b>${(m => m[0].toUpperCase() + m.slice(1))(new Date(y, bm, 1).toLocaleDateString('fr-FR', { month: 'long' }))}</b><span>ton mois le plus chargé</span></div>
    ${tg ? `<div class="rc"><b>${esc(tg[0])}</b><span>ton genre de l’année</span></div>` : ''}
+   ${(ip => ip?.hours ? `<div class="rc"><b>${Math.round(ip.hours)} h</b><span>sur le lecteur IPTV${ip.channel ? ` (surtout ${esc(ip.channel)})` : ''}</span></div>` : '')(S.settings.iptv_stats?.[y])}
   </div>${top.length ? `<h4 style="margin:18px 0 10px">Tes séries de l’année</h4><div class="shelf">${top.map(([r, n], i) => card(r, `${i + 1}. ${plural(n, 'épisode')}`)).join('')}</div>` : ''}`;
 }
 let provList = null;
@@ -517,7 +681,8 @@ async function pushPanel() {
   const box = $('#pushp'); if (!box) return;
   const st = await Push.state();
   const msg = { off: '', install: 'Sur iPhone et iPad, ajoute d’abord l’app à l’écran d’accueil (Safari › Partager › Sur l’écran d’accueil), puis ouvre-la depuis l’icône et reviens ici.', unsupported: 'Ce navigateur ne gère pas les notifications.', denied: 'Les notifications sont bloquées pour ce site dans les réglages de l’appareil.', ready: 'Reçois une notification quand un nouvel épisode d’une série de ta liste sort (vérifié 4 fois par jour). À activer sur chaque appareil.', on: 'Activées sur cet appareil.' }[st];
-  box.innerHTML = `<p class="mut">${msg}</p><div class="acts" style="margin-bottom:0">${st === 'ready' ? '<button class="pri" data-act="pushon">Activer sur cet appareil</button>' : ''}${st === 'on' ? '<button class="sec" data-act="pushtest">Envoyer un test</button><button class="ghost" data-act="pushoff">Désactiver ici</button>' : ''}</div>`;
+  box.innerHTML = `<p class="mut">${msg}</p><div class="acts" style="margin-bottom:0">${st === 'ready' ? '<button class="pri" data-act="pushon">Activer sur cet appareil</button>' : ''}${st === 'on' ? '<button class="sec" data-act="pushtest">Envoyer un test</button><button class="ghost" data-act="pushoff">Désactiver ici</button>' : ''}</div>
+  ${S.v5 ? `<label class="chk2"><input type="checkbox" data-set="status_alerts" ${S.settings.status_alerts ? 'checked' : ''}> Série annulée, terminée, ou nouvelle saison annoncée</label><label class="chk2"><input type="checkbox" data-set="digest" ${S.settings.digest ? 'checked' : ''}> Résumé de ma semaine le dimanche</label><p class="mut" style="margin-top:8px">Le lecteur IPTV peut aussi te prévenir ici : enregistrement raté, disque plein, match qui commence, temps d’écran des enfants écoulé.</p>` : ''}`;
 }
 function vProfile(out) {
   const L = rows(), tv = L.filter(r => r.type === 'tv'), mv = L.filter(r => r.type === 'movie' && r.watched_at);
@@ -539,7 +704,9 @@ function vProfile(out) {
    <div class="stat"><b>${epsN}</b><span>épisodes vus</span></div><div class="stat"><b>${mv.length}</b><span>films vus</span></div>
    <div class="stat"><b>${cur.n}</b><span>vus en ${new Date().toLocaleDateString('fr-FR', { month: 'long' })}</span></div>
    <div class="stat"><b>${dur(left)}</b><span>pour rattraper tes séries en cours</span></div></div>
-  ${years.length ? `<h3>Mon année <select class="field" id="yr" aria-label="Année" style="min-height:40px;font:500 16px Archivo,sans-serif">${years.map(y => `<option ${y === S.ui.year ? 'selected' : ''}>${y}</option>`).join('')}</select></h3>${yearRecap(ev, S.ui.year)}` : ''}
+  ${cloud() && S.v5 ? '<h3>Mes écrans <small>lecteur IPTV</small></h3><div class="panel" id="screens"><span class="spin"></span></div>' : ''}
+  ${years.length ? `<h3>Mon année <select class="field" id="yr" aria-label="Année" style="min-height:40px;font:500 16px Archivo,sans-serif">${years.map(y => `<option ${y === S.ui.year ? 'selected' : ''}>${y}</option>`).join('')}</select><button class="sec" data-act="yearimg" style="margin-left:auto">Créer l’image</button></h3>${yearRecap(ev, S.ui.year)}` : ''}
+  ${!cloud() || S.v5 ? goalsPanel() : ''}
   <h3>12 derniers mois <small>épisodes et films</small></h3>
   <div class="months">${months.map(m => `<div><s style="height:${100 * m.n / mmax}%">${m.n ? `<em>${m.n}</em>` : ''}</s>${esc(m.l)}</div>`).join('')}</div>
   <h3>Genres préférés</h3>${gs.length ? `<div class="gen">${gs.map(([k, n]) => `<div><span>${esc(k)}</span><s style="width:${Math.max(4, 100 * n / gm)}%"></s><em>${n}</em></div>`).join('')}</div>` : '<p class="mut">Coche des épisodes ou des films pour voir tes genres.</p>'}
@@ -547,14 +714,20 @@ function vProfile(out) {
   <h3>Réglages</h3>
   <div class="panel"><h4>Clé TMDB</h4><p class="mut">Gratuite : crée un compte sur themoviedb.org, puis Paramètres › API. Colle la « clé API » ou le « jeton d’accès en lecture ».${cloud() ? ' Elle est enregistrée avec ton compte : à faire une seule fois.' : ''}</p>
    <form id="fkey" class="row2" style="margin:0"><input class="field" id="key" type="password" autocomplete="off" placeholder="${S.settings.tmdb_key ? 'Clé enregistrée (colle une nouvelle clé pour la remplacer)' : 'Clé API TMDB'}"><button class="pri">Enregistrer</button></form>
-   <p class="mut" style="margin:8px 0 0"><a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">Ouvrir la page des clés TMDB</a></p></div>
-  ${S.settings.tmdb_key ? '<div class="panel"><h4>Mes abonnements</h4><p class="mut">Coche tes plateformes : elles ressortent sur les fiches, dans le filtre « Sur mes abonnements » et dans Découvrir.</p><div class="pchips" id="provs"><span class="spin"></span></div></div>' : ''}
+   <p class="mut" style="margin:8px 0 0"><a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">Ouvrir la page des clés TMDB</a></p>
+   ${!S.settings.tmdb_key && S.tmdbShared ? '<p class="mut" style="margin:8px 0 0">Tu utilises la clé partagée par un proche : rien à faire.</p>' : ''}
+   ${cloud() && S.v5 && S.settings.tmdb_key ? `<label class="chk2"><input type="checkbox" data-act2="tshare" ${S.tmdbShared ? 'checked' : ''}> Partager ma clé avec les proches que j’invite (ils n’ont pas à en créer une)</label>` : ''}</div>
+  ${hasTmdb() ? '<div class="panel"><h4>Mes abonnements</h4><p class="mut">Coche tes plateformes : elles ressortent sur les fiches, dans le filtre « Sur mes abonnements » et dans Découvrir.</p><div class="pchips" id="provs"><span class="spin"></span></div></div>' : ''}
   ${cloud() ? '<div class="panel"><h4>Notifications</h4><div id="pushp"><span class="spin"></span></div></div>' : ''}
+  <div class="panel"><h4>Confort</h4><label class="chk2"><input type="checkbox" data-local="nospoil" ${noSpoil() ? 'checked' : ''}> Sans spoiler : titres et images des épisodes pas encore vus cachés</label>
+   ${S.v5 ? `<label class="chk2"><input type="checkbox" data-set="share_ratings" ${S.settings.share_ratings ? 'checked' : ''}> Mes notes et avis visibles des proches avec qui je partage une liste</label><form class="row2" id="fname" style="margin:10px 0 0"><input class="field" id="dname" maxlength="30" placeholder="Mon prénom (vu par mes proches)" value="${esc(S.settings.display_name)}"><button class="sec">Enregistrer</button></form>` : ''}</div>
+  ${cloud() && S.v5 ? `<div class="panel"><h4>Inviter un proche</h4><p class="mut">Crée son compte et un lien de connexion à lui envoyer (SMS, WhatsApp…). Il pourra ensuite rejoindre tes listes partagées.</p><form class="row2" id="finv" style="margin:0"><input class="field" id="invm" type="email" placeholder="Son email" required><button class="pri">Créer le lien</button></form>${S.ui.inv ? `<div class="kv"><code>${esc(S.ui.inv)}</code><button class="sec" data-act="copy" data-v="${esc(S.ui.inv)}">Copier</button></div>${navigator.share ? '<div class="acts"><button class="sec" data-act="invshare">Partager le lien</button></div>' : ''}<p class="mut" style="margin:6px 0 0">Le lien ne sert qu’une fois.</p>` : ''}</div>
+  <div class="panel"><h4>Rapports du lecteur IPTV</h4><p class="mut">Ce que le lecteur envoie quand quelque chose se passe mal (ou quand tu le demandes dans ses Diagnostics).</p><div id="reps"><span class="spin"></span></div></div>` : ''}
   ${cloud() ? `<div class="panel"><h4>Lecteur IPTV</h4><p class="mut">Pour que le lecteur IPTV coche tout seul les épisodes que tu regardes, colle ces trois valeurs dans ses réglages (Réglages › Avancé › Suivi des séries), sur un seul appareil : les autres les reçoivent par la synchro. Garde le jeton pour toi : il permet de lire ta liste et d’y cocher des épisodes.</p>
    <p class="mut">${S.iptvSeen ? `Dernier passage du lecteur : ${esc(new Date(S.iptvSeen).toLocaleString('fr-FR', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }))} · ${plural(S.avail.size, 'titre')} de ta liste trouvé${S.avail.size > 1 ? 's' : ''} dans son catalogue.` : 'Le lecteur ne s’est pas encore connecté.'}</p>
    ${[['Adresse', CONFIG.supabaseUrl], ['Clé publique', CONFIG.supabaseAnonKey], ['Jeton', S.settings.sync_token]].map(([l, v]) => `<div class="mut" style="margin-top:10px">${l}</div><div class="kv"><code>${esc(v)}</code><button class="sec" data-act="copy" data-v="${esc(v)}">Copier</button></div>`).join('')}
    <div class="acts"><button class="ghost danger" data-act="regen">Changer le jeton</button></div></div>` : ''}
-  <div class="panel"><h4>Importer</h4><p class="mut">Accepte : l’export de TV Time (fichiers CSV de ta demande de données, celui des épisodes vus), une sauvegarde de Générique, ou celle de la première version sur Claude. Les titres sont retrouvés sur TMDB.</p>
+  <div class="panel"><h4>Importer</h4><p class="mut">Accepte : TV Time (CSV de ta demande de données, celui des épisodes vus), Letterboxd (watched, ratings, diary ou watchlist en CSV), IMDb (export de tes notes ou de ta liste en CSV), Trakt (JSON : watched-movies, watched-shows, history), une sauvegarde de Générique, ou celle de la première version sur Claude. Les titres sont retrouvés sur TMDB.</p>
    <label class="sec" style="cursor:pointer;min-height:44px">Choisir des fichiers<input id="imp" type="file" accept=".csv,.json,.txt,text/csv,application/json" multiple hidden></label>
    <details style="margin-top:12px"><summary class="mut" style="cursor:pointer">Coller une sauvegarde de la première version</summary><textarea class="field" id="impt" style="margin-top:8px"></textarea><div class="acts"><button class="sec" data-act="importtext">Importer le texte</button></div></details>
    <p class="mut" id="impst" style="margin-top:10px" role="status">${esc(S.ui.imp || '')}</p></div>
@@ -570,7 +743,19 @@ function vProfile(out) {
   };
   $('#imp').onchange = e => importFiles([...e.target.files]);
   const yr = $('#yr'); if (yr) yr.onchange = () => { S.ui.year = +yr.value; render(); };
-  providerChooser(); pushPanel();
+  const fg = $('#fgoal'); if (fg) fg.onsubmit = async e => {
+    e.preventDefault(); const y = new Date().getFullYear(), v = Object.fromEntries([...new FormData(fg)].map(([k, x]) => [k, Math.max(0, Math.round(+x) || 0)]).filter(([, x]) => x));
+    S.settings.goals = { ...(S.settings.goals || {}), [y]: v };
+    try { await B.saveSettings({ goals: S.settings.goals }); toast('Défis enregistrés'); } catch (err) { fail(err); } render();
+  };
+  const fn = $('#fname'); if (fn) fn.onsubmit = async e => { e.preventDefault(); S.settings.display_name = $('#dname').value.trim(); try { await B.saveSettings({ display_name: S.settings.display_name }); toast('Prénom enregistré'); } catch (err) { fail(err); } };
+  const fi = $('#finv'); if (fi) fi.onsubmit = async e => {
+    e.preventDefault(); const email = $('#invm').value.trim(); if (!email) return;
+    const { data, error } = await Cloud.sb.functions.invoke('gen-invite', { body: { email, redirect: location.origin + location.pathname } });
+    if (error || !data?.link) { let m = ''; try { m = (await error?.context?.json())?.error || ''; } catch { } toast(m || (error?.context?.status === 404 ? 'Invitations pas encore activées (fonction gen-invite à déployer)' : 'Lien impossible à créer')); return; }
+    S.ui.inv = data.link; render();
+  };
+  providerChooser(); pushPanel(); screens(); if (cloud() && S.v5) reportsPanel();
 }
 
 /* ================================================================ fiche (titre ou personne) */
@@ -579,7 +764,7 @@ async function openDetail(type, id, fromSheet) {
   id = +id;
   if (!fromSheet) S.ui.back = [];
   pushOpen({ kind: 'title', type, id, tmp: null }); if (!fromSheet) S.ui.back = [];
-  S.ui.openSeasons = new Set(); S.ui.confirmDel = false; S.ui.epEdit = null; S.ui.trailer = false;
+  S.ui.openSeasons = new Set(); S.ui.confirmDel = false; S.ui.epEdit = null; S.ui.trailer = false; S.ui.redate = null; S.ui.tvpick = null;
   const r = S.shows.get(kShow(type, id));
   if (!r) {
     S.ui.open.tmp = rowIn({ type, tmdb_id: id, data: { title: '' } });
@@ -598,7 +783,9 @@ async function openPerson(id) {
     const seen = new Set();
     const credits = (j.combined_credits?.cast || []).filter(c => (c.media_type === 'tv' || c.media_type === 'movie') && !seen.has(c.media_type + c.id) && seen.add(c.media_type + c.id) && !(c.genre_ids || []).includes(10767))
       .sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0)).slice(0, 36);
-    if (S.ui.open?.kind === 'person' && S.ui.open.id === +id) { S.ui.open.p = { name: j.name, photo: j.profile_path, born: j.birthday, place: j.place_of_birth, died: j.deathday, bio: bio || '', credits }; renderSheet(); }
+    const seen2 = new Set(), mine = (j.combined_credits?.cast || []).concat(j.combined_credits?.crew || []).filter(c => (c.media_type === 'tv' || c.media_type === 'movie') && !seen2.has(c.media_type + c.id) && seen2.add(c.media_type + c.id))
+      .map(c => S.shows.get(kShow(c.media_type, c.id))).filter(r => r && (r.type === 'movie' ? r.watched_at : seenCount(r) > 0));
+    if (S.ui.open?.kind === 'person' && S.ui.open.id === +id) { S.ui.open.p = { name: j.name, photo: j.profile_path, born: j.birthday, place: j.place_of_birth, died: j.deathday, bio: bio || '', credits, mine }; renderSheet(); }
   } catch { toast('TMDB ne répond pas'); }
 }
 function goBack() { const o = S.ui.back.pop(); if (!o) return closeSheet(); S.ui.open = o; S.ui.openSeasons = new Set(); S.ui.epEdit = null; S.ui.trailer = false; renderSheet(); $('#sheet').scrollTop = o.y || 0; }
@@ -606,7 +793,7 @@ function closeSheet() { S.ui.open = null; S.ui.back = []; $('#ov').classList.rem
 async function loadSeason(id, n) {
   const k = id + ':' + n; if (S.seasonCache.has(k)) return;
   S.seasonCache.set(k, 'loading');
-  try { const j = await tm(`/tv/${id}/season/${n}`); S.seasonCache.set(k, j.episodes || []); } catch { S.seasonCache.delete(k); }
+  try { const j = await tm(`/tv/${id}/season/${n}`); S.seasonCache.set(k, j.episodes || []); } catch { S.seasonCache.set(k, 'err'); setTimeout(() => S.seasonCache.get(k) === 'err' && S.seasonCache.delete(k), 30e3); } // pas de nouvel essai tout de suite (sinon boucle)
   if (S.ui.open?.id === id) renderSheet();
 }
 const castTile = c => `<button class="ct" data-act="person" data-id="${c.id}"><span class="ph">${c.p ? `<img loading="lazy" src="${IMG}w185${esc(c.p)}" alt="">` : esc((c.n || '?')[0])}</span><b>${esc(c.n)}</b><small>${esc(c.ch)}</small></button>`;
@@ -623,6 +810,7 @@ function renderPerson(sh, o) {
   sh.innerHTML = `${sheetTop()}<div class="db" style="padding-top:calc(70px + env(safe-area-inset-top))">${!p ? '<p class="mut"><span class="spin"></span> Chargement…</p>' : `
    <div class="pers"><span class="ph big">${p.photo ? `<img src="${IMG}w342${esc(p.photo)}" alt="">` : ''}</span><div><h2>${esc(p.name)}</h2><p class="mut">${[p.born ? `Né·e le ${fmt(p.born, { day: 'numeric', month: 'long', year: 'numeric' })}` : '', p.place, p.died ? `mort·e le ${fmt(p.died, { day: 'numeric', month: 'long', year: 'numeric' })}` : ''].filter(Boolean).map(esc).join(' · ')}</p></div></div>
    ${p.bio ? `<details class="bio"><summary>${esc(p.bio.slice(0, 260))}${p.bio.length > 260 ? '… <u>Lire plus</u>' : ''}</summary>${p.bio.length > 260 ? `<p>${esc(p.bio)}</p>` : ''}</details>` : ''}
+   ${p.mine?.length ? `<h3>Déjà vu${p.mine.length > 1 ? 's' : ''} <small>${p.mine.length} titre${p.mine.length > 1 ? 's' : ''} de ta liste</small></h3><div class="shelf">${p.mine.map(r => card(r)).join('')}</div>` : ''}
    <h3>Filmographie <small>les plus connus</small></h3><div class="grid">${p.credits.map(c => { const x = fromSearch(c); const r = S.shows.get(kShow(x.type, x.tmdb_id)) || x; return card(r, [x.type === 'tv' ? 'Série' : 'Film', x.data.year, c.character].filter(Boolean).join(' · ')); }).join('')}</div>`}</div>`;
 }
 function renderTitle(sh, o) {
@@ -638,10 +826,10 @@ function renderTitle(sh, o) {
     const list = Array.isArray(eps) ? eps : Array.from({ length: se.count }, (_, i) => ({ episode_number: i + 1 }));
     return `<details class="season" data-s="${se.n}" ${open ? 'open' : ''}><summary><b>Saison ${se.n}</b><span class="mut">${c}/${airedN}${se.count > airedN ? ` · ${se.count - airedN} à venir` : ''}</span>${inList && airedN ? `<button class="sec" data-act="season" data-s="${se.n}">${c >= airedN ? 'Tout décocher' : 'Saison vue'}</button>` : ''}</summary>
     ${open ? `<div class="eps">${eps === 'loading' ? '<p class="mut"><span class="spin"></span></p>' : ''}${list.map(ep => {
-      const e = ep.episode_number, ok = e <= airedN, on = isSeen(o.id, se.n, e), k = kEp(o.id, se.n, e), mt = S.epMeta.get(k) || {}, edit = S.ui.epEdit === k;
-      return `<div class="epr"><div class="st">${ep.still_path ? `<img loading="lazy" src="${IMG}w300${esc(ep.still_path)}" alt="">` : ''}</div><div><b>${e}. ${esc(ep.name || 'Épisode ' + e)}</b><span>${ep.air_date ? (ok ? fmt(ep.air_date, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Sortie le ' + fmt(ep.air_date, { day: 'numeric', month: 'long' })) : ''}${ep.runtime ? ` · ${ep.runtime} min` : ''}</span>
+      const e = ep.episode_number, ok = e <= airedN, on = isSeen(o.id, se.n, e), k = kEp(o.id, se.n, e), mt = S.epMeta.get(k) || {}, edit = S.ui.epEdit === k, hide = noSpoil() && !on, w = S.eps.get(o.id)?.get(se.n + ':' + e);
+      return `<div class="epr"><div class="st ${hide ? 'spoil' : ''}">${ep.still_path ? `<img loading="lazy" src="${IMG}w300${esc(ep.still_path)}" alt="">` : ''}</div><div><b>${e}. ${esc(hide ? 'Épisode ' + e : (ep.name || 'Épisode ' + e))}</b><span>${ep.air_date ? (ok ? fmt(ep.air_date, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Sortie le ' + fmt(ep.air_date, { day: 'numeric', month: 'long' })) : ''}${ep.runtime ? ` · ${ep.runtime} min` : ''}</span>
         ${on && (mt.r || mt.n) && !edit ? `<span class="epn">${mt.r ? '<i>' + '★'.repeat(mt.r) + '</i> ' : ''}${esc(mt.n || '')}</span>` : ''}
-        ${inList && ok && !on ? `<br><button class="upto" data-act="upto" data-s="${se.n}" data-e="${e}">Vu jusqu’ici</button>` : ''}${on && !edit ? `<br><button class="upto" data-act="epedit" data-k="${k}">${mt.r || mt.n ? 'Modifier ma note' : 'Noter cet épisode'}</button>` : ''}</div>
+        ${inList && ok && !on ? `<br><button class="upto" data-act="upto" data-s="${se.n}" data-e="${e}">Vu jusqu’ici</button>` : ''}${on && !edit ? `<br><button class="upto" data-act="epedit" data-k="${k}">${mt.r || mt.n ? 'Modifier ma note' : 'Noter cet épisode'}</button> <button class="upto" data-act="redate" data-k="${k}">Vu le ${esc(fmt(w, { day: 'numeric', month: 'short', year: 'numeric' }))}</button>` : ''}${S.ui.redate === k ? redateForm(w) : ''}</div>
       ${inList ? `<button class="chk ${on ? 'on' : ''}" data-act="ep" data-s="${se.n}" data-e="${e}" aria-pressed="${on}" aria-label="Épisode ${e} vu" ${ok ? '' : 'disabled'}>${ic.check}</button>` : '<span></span>'}</div>
       ${edit ? `<form class="epform" data-k="${k}"><div class="stars" role="group" aria-label="Note de l’épisode">${[1, 2, 3, 4, 5].map(i => `<button type="button" data-act="eprate" data-n="${i}" class="${(mt.r || 0) >= i ? 'on' : ''}" aria-label="${i} sur 5">★</button>`).join('')}</div><textarea class="field" placeholder="Ton avis sur cet épisode…" maxlength="1000">${esc(mt.n || '')}</textarea><div class="acts" style="margin:8px 0 0"><button class="pri">Enregistrer</button><button type="button" class="ghost" data-act="epcancel">Annuler</button></div></form>` : ''}`;
     }).join('')}</div>` : ''}</details>`;
@@ -651,14 +839,16 @@ function renderTitle(sh, o) {
   <div class="hero">${S.ui.trailer && x?.trailer ? `<iframe src="https://www.youtube-nocookie.com/embed/${esc(x.trailer.key)}?autoplay=1&rel=0&playsinline=1" title="Bande-annonce" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>` : d.backdrop ? `<img src="${IMG}w1280${esc(d.backdrop)}" alt="">` : ''}</div>
   <div class="dh ${S.ui.trailer ? 'tr' : ''}">${poster(r, { size: 'w342' })}<div><h2>${esc(d.title || '…')}</h2><p class="mut" style="margin:6px 0 0">${esc(meta.join(' · '))}</p></div></div>
   <div class="db">
-   <div class="acts">${!inList ? `<button class="pri" data-act="add">${ic.plus} Ajouter à ma liste</button>${!tv ? '<button class="sec" data-act="addseen">Déjà vu</button>' : ''}` :
+   <div class="acts">${cloud() && onIptv(r) && S.devices.some(online) ? `<button class="sec" data-act="tvplay">${ic.play} Regarder sur la TV</button>` : ''}${!inList ? `<button class="pri" data-act="add">${ic.plus} Ajouter à ma liste</button>${!tv ? '<button class="sec" data-act="addseen">Déjà vu</button>' : ''}` :
       tv ? `${n ? `<button class="pri" data-act="nextd">${ic.check} ${rw ? 'Revu' : 'Vu'} ${SE(n.s, n.e)}</button>` : `<span class="sec" style="cursor:default">${esc(STL[st])}</span>`}${rw ? '<button class="sec" data-act="rwstop">Arrêter de revoir</button>' : S.rwOK && !n && seenCount(r) ? '<button class="sec" data-act="rewatch">Revoir</button>' : ''}<button class="sec ${r.fav ? 'on' : ''}" data-act="fav" aria-pressed="${r.fav}">${ic.heart} Favori</button><button class="sec" data-act="drop">${r.dropped ? 'Reprendre' : 'Abandonner'}</button>` :
         `<button class="pri" data-act="movie">${r.watched_at ? 'Marquer comme non vu' : `${ic.check} Marquer comme vu`}</button>${r.watched_at && S.rwOK ? `<button class="sec" data-act="rewatched">${ic.check} Revu aujourd’hui</button>` : ''}<button class="sec ${r.fav ? 'on' : ''}" data-act="fav" aria-pressed="${r.fav}">${ic.heart} Favori</button>`}
     ${x?.trailer ? `<button class="sec" data-act="trailer">${ic.film} ${S.ui.trailer ? 'Fermer la bande-annonce' : 'Bande-annonce' + (x.trailer.fr ? '' : ' (VO)')}</button>` : ''}
     ${inList ? `<button class="ghost danger" data-act="del">${S.ui.confirmDel ? 'Confirmer le retrait' : 'Retirer'}</button>` : ''}</div>
+   ${S.ui.tvpick === o.id ? `<div class="acts">${S.devices.filter(online).map(dv => `<button class="sec" data-act="tvgo" data-d="${esc(dv.device_id)}">Sur ${esc(devName(dv))}</button>`).join('')}</div>` : ''}
    ${rw ? `<p><b>Revisionnage</b> · ${rwSeen(r)}/${airedTotal(d)} épisodes revus${r.views ? ` · ${r.views + 2}e fois` : ''}</p>` : ''}
-   ${inList && tv ? `<p><b>${esc(STL[st])}</b>${fois((r.views || 0) + 1)} · ${seenCount(r)}/${airedTotal(d)} épisodes vus${st === 'watching' || (st === 'plan' && airedTotal(d)) ? ` · encore ${dur(remaining(r))} pour être à jour` : ''}${d.next?.date ? ` · prochain épisode le ${fmt(d.next.date, { day: 'numeric', month: 'long' })}` : ''}</p>` : ''}
-   ${inList && !tv && r.watched_at ? `<p>Vu le ${fmt(r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })}${r.views ? ` · vu ${r.views + 1} fois (dernière fois le ${fmt(r.last_at || r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })})` : ''}</p>` : ''}
+   ${inList && tv ? `<p><b>${esc(STL[st])}</b>${fois((r.views || 0) + 1)} · ${seenCount(r)}/${airedTotal(d)} épisodes vus${st === 'watching' || (st === 'plan' && airedTotal(d)) ? ` · encore ${dur(remaining(r))} pour être à jour` : ''}${st === 'watching' && paceText(r) ? ' · ' + paceText(r) : ''}${d.next?.date ? ` · prochain épisode le ${fmt(d.next.date, { day: 'numeric', month: 'long' })}` : ''}</p>` : ''}
+   ${inList && !tv && r.watched_at ? `<p>Vu le ${fmt(r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })}${r.views ? ` · vu ${r.views + 1} fois (dernière fois le ${fmt(r.last_at || r.watched_at, { day: 'numeric', month: 'long', year: 'numeric' })})` : ''} <button class="upto" data-act="redate" data-k="movie">Changer la date</button></p>${S.ui.redate === 'movie' ? redateForm(r.watched_at) : ''}` : ''}
+   ${inList && tv && st === 'watching' ? prevBox(r) : ''}
    ${!tv && d.release && daysFrom(d.release) > 0 ? `<p>Sortie le ${fmt(d.release, { day: 'numeric', month: 'long', year: 'numeric' })}</p>` : ''}
    ${d.overview ? `<p>${esc(d.overview)}</p>` : ''}
    ${onIptv(r) ? `<p class="iptvline"><span class="iptv">IPTV</span> Disponible dans ton lecteur IPTV</p>` : ''}
@@ -671,13 +861,17 @@ function renderTitle(sh, o) {
    ${inList ? `<h3 style="margin-top:20px">Ma note</h3><div class="stars" role="group" aria-label="Ma note">${[1, 2, 3, 4, 5].map(i => `<button data-act="rate" data-n="${i}" class="${r.rating >= i ? 'on' : ''}" aria-label="${i} sur 5">★</button>`).join('')}</div>
    <h3 style="margin-top:20px">Mes listes</h3><div class="lists">${lists.map(l => `<button class="chip" data-act="tlist" data-l="${esc(l)}" aria-pressed="${r.lists.includes(l)}">${esc(l)}</button>`).join('')}<form id="nlist"><input id="nl" placeholder="Nouvelle liste" maxlength="40" aria-label="Nom de la nouvelle liste"><button class="sec">Créer</button></form></div>
    ${sharedChips}
+   ${cloud() && S.v5 && tv ? duoBox(o.id) : ''}
    <h3 style="margin-top:20px">Ma note perso</h3><textarea class="field" id="note" placeholder="Ce que tu en as pensé, où tu l’as vu, avec qui…">${esc(r.note)}</textarea>` : sharedChips}
-   ${tv ? `<h3>Épisodes</h3>${seasonsHtml || '<p class="mut">Pas d’épisodes connus.</p>'}` : ''}
+   ${cloud() && S.v5 && d.title ? friendsBox(o.type, o.id) : ''}
+   ${tv ? `<h3>Épisodes ${(d.seasons || []).length ? `<button class="sec" data-act="ratings" style="margin-left:auto;font:500 14px Archivo,sans-serif">${S.ui.grid === o.id ? 'Masquer les notes' : 'Tableau des notes'}</button>` : ''}</h3>${S.ui.grid === o.id ? ratingsGrid(r) : ''}${seasonsHtml || '<p class="mut">Pas d’épisodes connus.</p>'}` : ''}
    <div id="similar"></div>
   </div>`;
   for (const det of sh.querySelectorAll('details.season')) det.addEventListener('toggle', () => { const s = +det.dataset.s; if (det.open) { if (S.ui.openSeasons.has(s)) return; S.ui.openSeasons.add(s); loadSeason(o.id, s); renderSheet(); } else S.ui.openSeasons.delete(s); });
   const nf = $('#nlist'); if (nf) nf.onsubmit = e => { e.preventDefault(); const v = $('#nl').value.trim(); if (!v) return; if (!r.lists.includes(v)) r.lists = [...r.lists, v]; saveShowSoon(r, 0); render(); };
   const nt = $('#note'); if (nt) nt.oninput = () => { r.note = nt.value; saveShowSoon(r, 1000); };
+  const rf = sh.querySelector('form.redate'); if (rf) rf.onsubmit = e => { e.preventDefault(); saveRedate(o, rf.querySelector('input').value); };
+  const fd = $('#fduo'); if (fd) fd.onsubmit = e => { e.preventDefault(); const m = $('#duom').value.trim(); if (m) setDuo(o.id, m, true); };
   const ef = sh.querySelector('form.epform'); if (ef) { ef.querySelector('textarea').focus(); ef.onsubmit = e => { e.preventDefault(); saveEpNote(ef); }; }
   similar(o);
 }
@@ -689,7 +883,7 @@ async function saveEpNote(f) {
 }
 const simCache = new Map();
 async function similar(o) {
-  const k = o.type + o.id, box = $('#similar'); if (!box || !S.settings.tmdb_key) return;
+  const k = o.type + o.id, box = $('#similar'); if (!box || !hasTmdb()) return;
   try {
     if (!simCache.has(k)) simCache.set(k, (await tm(`/${o.type}/${o.id}/recommendations`)).results.slice(0, 16).map(x => fromSearch({ ...x, media_type: x.media_type || o.type })));
     const L = simCache.get(k); if (!L.length || S.ui.open?.id !== o.id) return;
@@ -698,24 +892,6 @@ async function similar(o) {
 }
 
 /* ================================================================ import / export */
-function parseCSV(t) {
-  t = t.replace(/^﻿/, '');
-  const first = t.split('\n')[0], dl = (first.split(';').length > first.split(',').length) ? ';' : ',';
-  const out = []; let row = [], f = '', q = false;
-  for (let i = 0; i < t.length; i++) {
-    const c = t[i];
-    if (q) { if (c === '"') { if (t[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
-    else if (c === '"') q = true;
-    else if (c === dl) { row.push(f); f = ''; }
-    else if (c === '\n' || c === '\r') { if (c === '\r' && t[i + 1] === '\n') i++; row.push(f); f = ''; if (row.some(x => x !== '')) out.push(row); row = []; }
-    else f += c;
-  }
-  row.push(f); if (row.some(x => x !== '')) out.push(row);
-  const head = (out.shift() || []).map(h => h.trim().toLowerCase());
-  return out.map(r => Object.fromEntries(head.map((h, i) => [h, (r[i] || '').trim()])));
-}
-const pickCol = (row, names) => { for (const n of names) if (row[n] !== undefined && row[n] !== '') return row[n]; return ''; };
-const toISO = v => { if (!v) return new Date().toISOString(); const d = new Date(/^\d+$/.test(v) ? +v * (v.length <= 10 ? 1000 : 1) : v.replace(' ', 'T')); return isNaN(d) ? new Date().toISOString() : d.toISOString(); };
 const status$ = m => { S.ui.imp = m; const el = $('#impst'); if (el) el.textContent = m; };
 
 async function resolveTv(name, tvdb) {
@@ -736,7 +912,7 @@ async function ensure(type, id) {
   S.shows.set(k, r); return r;
 }
 async function importFiles(files) {
-  if (!S.settings.tmdb_key) { toast('Ajoute d’abord ta clé TMDB'); return; }
+  if (!hasTmdb()) { toast('Ajoute d’abord ta clé TMDB'); return; }
   for (const f of files) {
     const txt = await f.text();
     if (/^\s*[{[]/.test(txt)) await importJSON(txt); else await importCSV(txt, f.name);
@@ -745,6 +921,9 @@ async function importFiles(files) {
 }
 async function importCSV(txt, name) {
   const data = parseCSV(txt); if (!data.length) { status$(`${name} : fichier vide`); return; }
+  const kind = importKind(data[0]);
+  if (kind === 'letterboxd') return importLetterboxd(data, name);
+  if (kind === 'imdb') return importImdb(data, name);
   const showGroups = new Map(), movies = [];
   for (const r of data) {
     const s = +pickCol(r, ['episode_season_number', 'season_number', 'season', 'saison']), e = +pickCol(r, ['episode_number', 'number', 'episode', 'épisode']);
@@ -775,8 +954,58 @@ async function importCSV(txt, name) {
   status$(`Import terminé : ${total - miss.length}/${total} titres.${miss.length ? ' Non trouvés : ' + miss.slice(0, 12).join(', ') + (miss.length > 12 ? '…' : '') : ''}`);
   render();
 }
+const findImdb = async tt => { const j = await tm(`/find/${tt}`, { external_source: 'imdb_id' }); return j.movie_results?.[0] ? ['movie', j.movie_results[0].id] : j.tv_results?.[0] ? ['tv', j.tv_results[0].id] : null; };
+async function importLetterboxd(data, name) {
+  const wl = /watchlist/i.test(name); let i = 0; const miss = [];
+  for (const row of data) {
+    const title = row.name || row.title, year = (row.year || '').slice(0, 4);
+    status$(`Letterboxd : ${++i}/${data.length} — ${title}`);
+    try {
+      const id = await resolveMovie(title, year); if (!id) { miss.push(title); continue; }
+      const r = await ensure('movie', id);
+      if (!wl) { r.watched_at ||= toISO(row['watched date'] || row.date); r.last_at ||= r.watched_at; }
+      const st = starsFrom(row.rating); if (st) r.rating ||= st;
+      if (row.review) r.note ||= row.review;
+      await B.saveShow(r);
+    } catch { miss.push(title); }
+  }
+  status$(`Letterboxd : ${data.length - miss.length}/${data.length} films.${miss.length ? ' Non trouvés : ' + miss.slice(0, 12).join(', ') : ''}`); render();
+}
+async function importImdb(data, name) {
+  const wl = /watchlist|liste/i.test(name); let i = 0; const miss = [];
+  for (const row of data) {
+    const title = row.title || row.const;
+    status$(`IMDb : ${++i}/${data.length} — ${title}`);
+    try {
+      const x = await findImdb(row.const); if (!x) { miss.push(title); continue; }
+      const r = await ensure(x[0], x[1]); const st = starsFrom(row['your rating'], 10); if (st) r.rating ||= st;
+      if (x[0] === 'movie' && !wl) { r.watched_at ||= toISO(row['date rated'] || row.created); r.last_at ||= r.watched_at; }
+      await B.saveShow(r);
+    } catch { miss.push(title); }
+  }
+  status$(`IMDb : ${data.length - miss.length}/${data.length} titres.${miss.length ? ' Non trouvés : ' + miss.slice(0, 12).join(', ') : ''}`); render();
+}
+async function importTrakt(v) {
+  const { movies, shows } = traktItems(v); let i = 0; const total = movies.length + shows.length, miss = [];
+  for (const m of movies) {
+    status$(`Trakt : ${++i}/${total} — ${m.title}`);
+    try { const id = m.tmdb || await resolveMovie(m.title, m.year); if (!id) { miss.push(m.title); continue; } const r = await ensure('movie', id); if (m.date) { r.watched_at ||= toISO(m.date); r.last_at ||= r.watched_at; } if (m.rating) r.rating ||= m.rating; await B.saveShow(r); } catch { miss.push(m.title); }
+  }
+  for (const s of shows) {
+    status$(`Trakt : ${++i}/${total} — ${s.title}`);
+    try {
+      const id = s.tmdb || await resolveTv(s.title); if (!id) { miss.push(s.title); continue; }
+      const r = await ensure('tv', id); await B.saveShow(r);
+      const mm = epMap(id), add = [];
+      for (const [se, e, w] of s.eps) if (se > 0 && !mm.has(se + ':' + e)) { const iso = toISO(w); mm.set(se + ':' + e, iso); add.push({ tmdb_id: id, season: se, episode: e, watched_at: iso, ...(cloud() ? { source: 'import' } : {}) }); }
+      if (add.length) await B.addEps(add);
+    } catch { miss.push(s.title); }
+  }
+  status$(`Trakt : ${total - miss.length}/${total} titres.${miss.length ? ' Non trouvés : ' + miss.slice(0, 12).join(', ') : ''}`); render();
+}
 async function importJSON(txt) {
   let v; try { v = JSON.parse(txt); } catch { status$('Fichier illisible'); return; }
+  if (Array.isArray(v) && v.some(x => x?.movie?.ids || x?.show?.ids)) return importTrakt(v);
   if (v.app === 'generique' && v.version === 2) {
     for (const r of v.shows || []) { const x = rowIn(r); S.shows.set(kShow(x.type, x.tmdb_id), x); await B.saveShow(x); }
     const add = []; for (const x of v.episodes || []) if (!isSeen(x.tmdb_id, x.season, x.episode)) { epMap(x.tmdb_id).set(x.season + ':' + x.episode, x.watched_at); if (x.rating || x.note) S.epMeta.set(kEp(x.tmdb_id, x.season, x.episode), { r: x.rating || 0, n: x.note || '' }); add.push(x); }
@@ -853,7 +1082,24 @@ document.addEventListener('click', async e => {
     case 'add': await addToList(o.type, o.id); break;
     case 'addseen': await addToList(o.type, o.id, true); break;
     case 'quickadd': b.disabled = true; await addToList(b.dataset.type, +b.dataset.id); break;
-    case 'seg': S.ui.seg = b.dataset.k; S.ui.filt = 'all'; $('#view').dataset.v = ''; render(); break;
+    case 'fclear': S.ui.f = {}; render(); break;
+    case 'ratings': S.ui.grid = S.ui.grid === o.id ? null : o.id; renderSheet(); if (S.ui.grid) for (const se of curRow.data.seasons || []) loadSeason(o.id, se.n); break;
+    case 'redate': S.ui.redate = S.ui.redate === b.dataset.k ? null : b.dataset.k; renderSheet(); break;
+    case 'redatecancel': S.ui.redate = null; renderSheet(); break;
+    case 'duostop': await setDuo(o.id, b.dataset.m, false); break;
+    case 'duook': if (b.dataset.m) await setDuo(o.id, b.dataset.m, true); break;
+    case 'tvplay': { const on = S.devices.filter(online); if (on.length === 1) playOn(on[0].device_id, curRow); else { S.ui.tvpick = o.id; renderSheet(); } break; }
+    case 'tvgo': S.ui.tvpick = null; renderSheet(); playOn(b.dataset.d, curRow); break;
+    case 'tvresume': Dev.send(b.dataset.d, 'play', { key: b.dataset.k, title: b.dataset.t, resume: true }); break;
+    case 'tvstop': await Dev.send(b.dataset.d, 'stop', {}); screens(); break;
+    case 'devforget': await Cloud.sb.from('gen_devices').delete().match({ user_id: S.user.id, device_id: b.dataset.d }); screens(); break;
+    case 'kids': await Dev.send(b.dataset.d, 'kids_extra', { profile: b.dataset.k, minutes: +b.dataset.m }); screens(); break;
+    case 'kidstop': await Dev.send(b.dataset.d, 'kids_stop', { profile: b.dataset.k }); screens(); break;
+    case 'repdel': await Cloud.sb.from('gen_reports').delete().eq('id', +b.dataset.id); S.reports = null; reportsPanel(); break;
+    case 'yearimg': b.disabled = true; try { await yearImage(S.ui.year); } finally { b.disabled = false; } break;
+    case 'invshare': navigator.share?.({ title: 'Générique', text: 'Je t’invite sur Générique, mon suivi de séries et de films :', url: S.ui.inv }).catch(() => { }); break;
+    case 'icalreset': { if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = 'Confirmer : l’ancienne adresse ne marchera plus'; return; } const { data, error } = await Cloud.sb.rpc('gen_ical_reset'); if (error) return fail(error); S.settings.ical_token = data; render(); toast('Nouvelle adresse : abonne-toi de nouveau dans ton agenda'); break; }
+    case 'seg': S.ui.seg = b.dataset.k; S.ui.filt = 'all'; S.ui.f = {}; $('#view').dataset.v = ''; render(); break;
     case 'filt': S.ui.filt = b.dataset.k; render(); break;
     case 'prov': {
       const id = +b.dataset.id, p = S.settings.providers; S.settings.providers = p.includes(id) ? p.filter(x => x !== id) : [...p, id];
@@ -875,6 +1121,18 @@ document.addEventListener('click', async e => {
     case 'login': localStorage.removeItem('generique-sans-compte'); location.reload(); break;
   }
 });
+document.addEventListener('change', async e => {
+  const el = e.target;
+  if (el.dataset.f) { S.ui.f[el.dataset.f] = el.value; render(); return; }
+  if (el.dataset.local === 'nospoil') { localStorage.setItem('generique-sans-spoiler', el.checked ? '1' : '0'); render(); return; }
+  if (el.dataset.set) { const k = el.dataset.set; S.settings[k] = el.checked; try { await B.saveSettings({ [k]: el.checked }); } catch (err) { fail(err); } return; }
+  if (el.dataset.act2 === 'tshare') {
+    const { error } = await Cloud.sb.rpc('gen_tmdb_share', { p_on: el.checked });
+    if (error) { el.checked = !el.checked; toast(error.message); return; }
+    S.tmdbShared = el.checked; toast(el.checked ? 'Clé partagée avec tes proches' : 'Clé plus partagée');
+  }
+});
+addEventListener('online', () => { if (cloud()) Q.flush().then(n => n && reload()).catch(() => { }); });
 addEventListener('keydown', e => { if (e.key === 'Escape' && S.ui.open) closeSheet(); });
 addEventListener('hashchange', () => { closeSheet(); render(); scrollTo(0, 0); });
 document.addEventListener('visibilitychange', () => { // revenir sur l'app = récupérer ce qui a changé ailleurs (autre appareil, lecteur IPTV, listes partagées)
@@ -911,19 +1169,31 @@ async function start() {
       Cloud.sb = createClient(CONFIG.supabaseUrl, CONFIG.supabaseAnonKey, { auth: { persistSession: true, autoRefreshToken: true } });
       const { data: { session } } = await Cloud.sb.auth.getSession();
       if (!session) { authView(); return; }
-      S.user = session.user; S.mode = 'cloud'; B = Cloud;
+      S.user = session.user; S.mode = 'cloud'; B = CloudQ;
       try { const c = JSON.parse(localStorage.getItem('generique-cache-' + S.user.id) || 'null'); if (c) { ingest(c); render(); } } catch { }
+      await Q.flush().catch(() => { });
       await reload();
+      shareIn();
       const cacheSave = () => { try { localStorage.setItem('generique-cache-' + S.user.id, JSON.stringify({ shows: rows().map(rowOut), eps: allEps(), settings: { ...S.settings, iptv_seen_at: S.iptvSeen }, shared: S.shared, avail: [...S.avail] })); } catch { } };
       cacheSave(); addEventListener('pagehide', cacheSave); document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') cacheSave(); });
       return;
     } catch (e) {
       console.error(e);
       const c = S.user && localStorage.getItem('generique-cache-' + S.user.id);
-      if (c) { ingest(JSON.parse(c)); S.mode = 'cloud'; B = Cloud; render(); toast('Hors connexion : affichage de la dernière copie'); return; }
+      if (c) { ingest(JSON.parse(c)); S.mode = 'cloud'; B = CloudQ; render(); toast('Hors connexion : affichage de la dernière copie'); return; }
       authView('Connexion au serveur impossible. Vérifie ta connexion ou la configuration Supabase.'); return;
     }
   }
   S.mode = 'local'; B = Local; await reload();
+  shareIn();
+}
+/* « Ajouter à Générique » depuis une autre appli (share_target du manifeste) : fiche TMDB, lien IMDb ou titre */
+async function shareIn() {
+  const sp = new URLSearchParams(location.search); if (!sp.has('partage')) return;
+  window.history.replaceState(null, '', location.pathname + '#decouvrir');
+  const t = sharedTarget(sp); if (!t) return;
+  if (t.type) return openDetail(t.type, t.id);
+  if (t.imdb) { try { const x = await findImdb(t.imdb); if (x) return openDetail(x[0], x[1]); } catch { } }
+  S.ui.dq = t.q || ''; $('#view').dataset.v = ''; render();
 }
 start();

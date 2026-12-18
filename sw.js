@@ -1,6 +1,6 @@
 // Service worker : l'app s'ouvre même hors connexion, et les affiches déjà vues restent en cache.
-const V = 'generique-v4';
-const SHELL = ['./', './index.html', './styles.css', './app.js', './config.js', './manifest.webmanifest', './icon-192.png'];
+const V = 'generique-v5';
+const SHELL = ['./', './index.html', './styles.css', './app.js', './lib.js', './config.js', './manifest.webmanifest', './icon-192.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));

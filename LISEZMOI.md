@@ -73,3 +73,16 @@ Ma liste › **Partagées** : crée une liste, puis invite quelqu'un par son ema
 
 ## Ce qui n'est pas possible
 - Les dates et épisodes viennent de TMDB : s'ils manquent pour une série très récente, c'est que TMDB ne les a pas encore.
+
+## Version 5 (lien avec le lecteur IPTV, invitations, agenda)
+
+1. Supabase › SQL Editor : exécuter `gen-v5.sql` (sans danger si relancé).
+2. Déployer les nouvelles fonctions (et redéployer `gen-notify`) :
+   - `supabase functions deploy gen-notify`
+   - `supabase functions deploy gen-invite`
+   - `supabase functions deploy gen-tmdb`
+   - `supabase functions deploy gen-ical --no-verify-jwt` (l'agenda est lu sans connexion, avec l'adresse secrète)
+3. Clé TMDB partagée (facultatif) : dans Profil, coche « Partager ma clé avec les proches que j'invite ». Elle est rangée dans le coffre (vault) sous le nom `gen_tmdb_key` ; les proches passent par la fonction `gen-tmdb` sans jamais la voir.
+4. Les notifications d'évènements (enregistrement raté, disque plein…) et le résumé du dimanche passent par `gen-notify` : la tâche planifiée de `gen-cron.sql` doit déjà tourner.
+
+Nouveautés : écrans du lecteur IPTV (« Regarder sur la TV », reprise, enregistrer à distance, temps d'écran des enfants, rapports d'erreur), inviter un proche par lien, regarder une série à deux, notes de tes proches, tableau des notes des épisodes, sans spoiler, « Précédemment », « à ce rythme », filtres de Ma liste, défis de l'année, bilan en image, agenda (iCal), imports Letterboxd / IMDb / Trakt, partage depuis une autre appli, changements gardés hors connexion. Tests : `node --test tests/lib.test.mjs`.

@@ -1,5 +1,7 @@
-// Générique : notifications « nouvel épisode ».
-// Appelée par pg_cron (en-tête x-gen-cle) pour tout le monde, ou par l'app avec {test:true} pour l'utilisateur connecté.
+// Générique : notifications « nouvel épisode », sorties de films, statut des séries (annulée, terminée, nouvelle
+// saison), résumé du dimanche, et messages du lecteur IPTV (enregistrement raté, disque plein, match…).
+// Appelée par pg_cron (en-tête x-gen-cle) pour tout le monde, par gen_iptv_event ({event: id}, même clé), ou par
+// l'app avec {test:true} pour l'utilisateur connecté.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import webpush from "npm:web-push@3.6.7";
 
@@ -80,13 +82,15 @@ Deno.serve(async (req) => {
 
   // Qui appelle ?
   let onlyUser: string | null = null, test = false;
+  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
   const cle = await secret("gen_cron_cle");
-  if (!(cle && req.headers.get("x-gen-cle") === cle)) {
+  const cron = !!(cle && req.headers.get("x-gen-cle") === cle);
+  if (!cron) {
     const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
     const { data } = await db.auth.getUser(token);
     if (!data?.user) return json({ error: "non autorisé" }, 401);
     onlyUser = data.user.id;
-    test = !!(await req.json().catch(() => ({})))?.test;
+    test = !!body?.test;
   }
 
   const pub = await secret("gen_vapid_public"), priv = await secret("gen_vapid_private");
@@ -112,20 +116,60 @@ Deno.serve(async (req) => {
     return json({ ok: true, sent, devices: (byUser.get(onlyUser!) ?? []).length });
   }
 
+  // Message du lecteur IPTV (gen_iptv_event) : envoyé tout de suite, une seule fois.
+  if (cron && typeof body.event === "number") {
+    const { data: ev } = await db.from("gen_events").select("*").eq("id", body.event).is("sent_at", null).maybeSingle();
+    if (!ev) return json({ ok: true, sent: 0 });
+    await send(byUser.get(ev.user_id as string) ?? [], { title: ev.title, body: ev.body, url: "./#profil", tag: `gen-ev-${ev.kind}-${ev.id}` });
+    await db.from("gen_events").update({ sent_at: new Date().toISOString() }).eq("id", ev.id);
+    return json({ ok: true, sent });
+  }
+
+  // Dimanche en fin d'après-midi (heure de Paris) : le résumé de la semaine.
+  const parisParts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Paris", weekday: "short", hour: "2-digit", hour12: false })
+    .formatToParts(new Date()).map((p) => [p.type, p.value]));
+  const sundayEvening = parisParts.weekday === "Sun" && Number(parisParts.hour) >= 17;
+  const dayCode = Number(paris(new Date()).replaceAll("-", ""));
+
   const today = paris(new Date()), yesterday = paris(new Date(Date.now() - 864e5));
   const since = new Date(Date.now() - 45 * 864e5).toISOString();
   for (const [uid, list] of byUser) {
-    const { data: st } = await db.from("gen_settings").select("tmdb_key,providers").eq("user_id", uid).maybeSingle();
+    const { data: st } = await db.from("gen_settings").select("*").eq("user_id", uid).maybeSingle();
     if (!st?.tmdb_key) continue;
+    const statusOn = st.status_alerts !== false;
+    const upcoming: { title: string; date: string }[] = [];
+    const statusNews: { title: string; body: string; tag: string; row: { user_id: string; tmdb_id: number; season: number; episode: number } }[] = [];
     const { data: shows } = await db.from("gen_shows").select("tmdb_id,data").eq("user_id", uid).eq("type", "tv").eq("dropped", false);
     const { data: done } = await db.from("gen_notified").select("tmdb_id,season,episode").eq("user_id", uid).gte("sent_at", since);
     const doneSet = new Set((done ?? []).map((d) => `${d.tmdb_id}:${d.season}:${d.episode}`));
+    // statuts deja annonces : gardes sans limite de date
+    const { data: stDone } = await db.from("gen_notified").select("tmdb_id,season,episode").eq("user_id", uid).in("season", [-3, -4]);
+    for (const d of stDone ?? []) doneSet.add(`${d.tmdb_id}:${d.season}:${d.episode}`);
     const news: { id: number; title: string; s: number; e: number; name: string; today: boolean }[] = [];
     for (const sh of shows ?? []) {
       const d = (sh.data ?? {}) as Record<string, unknown>;
       if (d.status === "Ended" || d.status === "Canceled") continue;
       const j = await tmdb(st.tmdb_key, `/tv/${sh.tmdb_id}`);
       if (!j) continue;
+      const showTitle = String(j.name ?? d.title ?? "");
+      const nxt = j.next_episode_to_air as Ep | null;
+      if (nxt?.air_date && nxt.air_date >= today && nxt.air_date <= paris(new Date(Date.now() + 7 * 864e5))) upcoming.push({ title: showTitle, date: nxt.air_date });
+      // statut : annulée / terminée (saison -3), nouvelle saison annoncée (saison -4, épisode = numéro de saison)
+      if (statusOn) {
+        const st2 = String(j.status ?? "");
+        const code = st2 === "Canceled" ? 1 : st2 === "Ended" ? 2 : 0;
+        if (code && d.status && d.status !== st2 && !doneSet.has(`${sh.tmdb_id}:-3:${code}`)) {
+          doneSet.add(`${sh.tmdb_id}:-3:${code}`);
+          statusNews.push({ title: showTitle, body: code === 1 ? "La série est annulée" : "La série est terminée", tag: `gen-st-${sh.tmdb_id}`,
+            row: { user_id: uid, tmdb_id: sh.tmdb_id, season: -3, episode: code } });
+        }
+        if (nxt?.air_date && nxt.episode_number === 1 && nxt.season_number > 1 && !doneSet.has(`${sh.tmdb_id}:-4:${nxt.season_number}`)) {
+          doneSet.add(`${sh.tmdb_id}:-4:${nxt.season_number}`);
+          const when = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long", year: "numeric" }).format(new Date(nxt.air_date + "T12:00:00Z"));
+          statusNews.push({ title: showTitle, body: `La saison ${nxt.season_number} arrive le ${when}`, tag: `gen-ns-${sh.tmdb_id}-${nxt.season_number}`,
+            row: { user_id: uid, tmdb_id: sh.tmdb_id, season: -4, episode: nxt.season_number } });
+        }
+      }
       for (const ep of [j.last_episode_to_air, j.next_episode_to_air] as (Ep | null)[]) {
         if (!ep?.air_date || (ep.air_date !== today && ep.air_date !== yesterday)) continue;
         const k = `${sh.tmdb_id}:${ep.season_number}:${ep.episode_number}`;
@@ -138,6 +182,25 @@ Deno.serve(async (req) => {
       }
     }
     // Films « à voir » : sortie au cinéma ou en VOD aujourd'hui, arrivée sur une de mes plateformes
+    for (const s of statusNews) await send(list, { title: s.title, body: s.body, url: "./#a-voir", tag: s.tag });
+    if (statusNews.length) await db.from("gen_notified").upsert(statusNews.map((s) => s.row));
+
+    // résumé du dimanche (une fois par semaine, saison -5)
+    if (sundayEvening && st.digest !== false) {
+      const { count: sent5 } = await db.from("gen_notified").select("tmdb_id", { count: "exact", head: true }).eq("user_id", uid).eq("season", -5).eq("episode", dayCode);
+      if (!sent5) {
+        const week = new Date(Date.now() - 7 * 864e5).toISOString();
+        const { count: eps } = await db.from("gen_episodes").select("tmdb_id", { count: "exact", head: true }).eq("user_id", uid).gte("watched_at", week);
+        const { count: mv } = await db.from("gen_shows").select("tmdb_id", { count: "exact", head: true }).eq("user_id", uid).eq("type", "movie").gte("watched_at", week);
+        const day = (iso: string) => new Intl.DateTimeFormat("fr-FR", { weekday: "short" }).format(new Date(iso + "T12:00:00Z"));
+        const next = upcoming.sort((a, b) => a.date.localeCompare(b.date)).slice(0, 4).map((u) => `${u.title} (${day(u.date)})`).join(", ");
+        const parts = [`Cette semaine : ${eps ?? 0} épisode${(eps ?? 0) > 1 ? "s" : ""}${mv ? ` et ${mv} film${mv > 1 ? "s" : ""}` : ""}.`];
+        if (next) parts.push(`À venir : ${next}.`);
+        await send(list, { title: "Ta semaine dans Générique", body: parts.join(" "), url: "./#profil", tag: "gen-dimanche" });
+        await db.from("gen_notified").upsert([{ user_id: uid, tmdb_id: 0, season: -5, episode: dayCode }]);
+      }
+    }
+
     const films = await movieNews(db, uid, st.tmdb_key, (st.providers ?? []) as number[], today);
     if (films.length > 3) {
       await send(list, { title: `${films.length} films de ta liste`, body: films.map((f) => f.title).join(", "), url: "./#a-voir", tag: "gen-films" });
